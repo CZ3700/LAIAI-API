@@ -4,6 +4,7 @@ import i18n from 'i18next';
 import useAuthStore, { currentRequestToken } from '../../../../store/auth';
 import { useResource, type ResourceState } from '../media/useResource';
 import { usePendingTasks } from '../media/usePendingTasks';
+import type { PendingVideo } from '../services/taskSettlement';
 import { wasCanceled } from '../services/mediaResults';
 import { useNavigate } from 'react-router-dom';
 import { createHandoff, type HandoffPayload } from './handoff';
@@ -33,6 +34,7 @@ interface PG26ContextValue {
   storageState: ResourceState;
   skillsState: ResourceState;
   pendingState: ResourceState;
+  linkingVideo: boolean;
   refreshPendingTasks: () => void;
   forgetPendingTask: (asset: PGAsset) => void;
   getSessionSignal: () => AbortSignal;
@@ -59,7 +61,7 @@ interface PG26ContextValue {
   modelsByType: (type: PGMediaType | 'chat') => PlaygroundModel[];
   assetsVersion: number;
   bumpAssetsVersion: () => void;
-  registerPendingTask: (asset: PGAsset) => void;
+  registerPendingTask: (asset: PendingVideo) => void;
 }
 
 const PG26Context = createContext<PG26ContextValue | null>(null);

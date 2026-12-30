@@ -89,7 +89,7 @@ export default function VideoEnhanceView() {
         }, signal, registerPendingTask, t('media.noTask'), storageConfigured);
         // Retrying a partial batch must not re-submit accepted jobs.
         setQueue(prev => prev.filter(item => item.id !== asset.id));
-        if (!result.linked) throw new Error(t('media.taskLinkFailed', { id: result.asset.upstream_task_id }));
+        if (!result.linked) break;
       }
     } catch (e) {
       if (!wasCanceled(e)) {

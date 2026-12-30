@@ -729,7 +729,7 @@ export function portConnectionRejectReason(
     !kinds.includes(media as SchemeAssetKind) &&
     port.modality !== 'text'
   ) {
-    return i18n.t('playground_2026:io_reject_type', '插孔「{{port}}」需要{{need}}，当前是{{got}}（文件类型不匹配）', {
+    return i18n.t('studio:params.io_reject_type', '插孔「{{port}}」需要{{need}}，当前是{{got}}（文件类型不匹配）', {
       port: socketLabel,
       need: needZh,
       got: assetKindLabelZh(media),
@@ -737,19 +737,19 @@ export function portConnectionRejectReason(
   }
 
   if (!(port.accepts || []).includes(sourceNodeType)) {
-    return i18n.t('playground_2026:io_reject_node', '插孔「{{port}}」不接受「{{node}}」节点', {
+    return i18n.t('studio:params.io_reject_node', '插孔「{{port}}」不接受「{{node}}」节点', {
       port: socketLabel,
       node: nodeTypeLabelZh(sourceNodeType),
     });
   }
 
   if (needZh) {
-    return i18n.t('playground_2026:io_reject_kind', '插孔「{{port}}」需要{{need}}，素材类型不匹配', {
+    return i18n.t('studio:params.io_reject_kind', '插孔「{{port}}」需要{{need}}，素材类型不匹配', {
       port: socketLabel,
       need: needZh,
     });
   }
-  return i18n.t('playground_2026:io_reject_upstream', '插孔「{{port}}」不接受该上游节点类型', {
+  return i18n.t('studio:params.io_reject_upstream', '插孔「{{port}}」不接受该上游节点类型', {
     port: socketLabel,
   });
 }
@@ -1398,18 +1398,18 @@ export function findStaleInputConnections(opts: {
       ? flowPortSocketLabel(port.label, handleId)
       : flowSocketLabelZh(handleId);
     if (!port) {
-      stale.push({ handleId, label, reason: i18n.t('playground_2026:io_stale_disabled', '当前模型未启用该入参口') });
+      stale.push({ handleId, label, reason: i18n.t('studio:params.io_stale_disabled', '当前模型未启用该入参口') });
       continue;
     }
     const srcType = resolveSourceType(sourceId);
     if (!srcType) {
-      stale.push({ handleId, label, reason: i18n.t('playground_2026:io_stale_missing', '上游节点已不存在') });
+      stale.push({ handleId, label, reason: i18n.t('studio:params.io_stale_missing', '上游节点已不存在') });
       continue;
     }
     const media = resolveSourceMedia?.(sourceId);
     if (!isPortCompatibleWithSource(port, srcType, media)) {
       const detail = portConnectionRejectReason(port, srcType, media, handleId);
-      const reason = detail?.replace(/^插孔「[^」]+」/, '') || i18n.t('playground_2026:io_stale_incompat', '上游类型不兼容');
+      const reason = detail?.replace(/^插孔「[^」]+」/, '') || i18n.t('studio:params.io_stale_incompat', '上游类型不兼容');
       stale.push({ handleId, label, reason });
     }
   }

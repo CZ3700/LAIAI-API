@@ -95,7 +95,7 @@ function ShellInner() {
   const { themeMode } = useThemeStore();
   const {
     albums, models, navModules, openTool, loadingConfig, configError, reloadConfig,
-    prefs, updatePrefs, albumsState, prefsState, skillsState, storageState, pendingState,
+    prefs, updatePrefs, albumsState, prefsState, skillsState, storageState, pendingState, linkingVideo,
   } = usePlayground2026();
   const [foldersOpen, setFoldersOpen] = useState(false);
   const folders = useMemo(() => albums.filter(album => !album.is_system), [albums]);
@@ -176,10 +176,10 @@ function ShellInner() {
         <Navigate to={route.redirect + location.hash} replace state={location.state} />
       ) : (
         <>
-          {failures.length > 0 && (
+          {(linkingVideo || failures.length > 0) && (
             <div className="studio-retry" role="status">
-              <span>{t('shell.partial')} · {failures.join(' · ')}</span>
-              <Button type="link" size="small" onClick={reloadConfig}>{t('shell.retry')}</Button>
+              <span>{linkingVideo ? t('media.taskLinkFailed') : [t('shell.partial'), ...failures].join(' · ')}</span>
+              {failures.length > 0 && <Button type="link" size="small" onClick={reloadConfig}>{t('shell.retry')}</Button>}
             </div>
           )}
           <div className="pg26-workspace">

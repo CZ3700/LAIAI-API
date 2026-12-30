@@ -15,6 +15,7 @@ import {
 import {
   durationStops,
   formatChoiceLabel,
+  formatGroupLabel,
   formatParamHint,
   formatParamLabel,
   isDurationParam,
@@ -551,9 +552,7 @@ export const DynamicSchemeParams: React.FC<DynamicSchemeParamsProps> = ({
       )}
       {groupedEntries.map(([groupName, groupParams]) => (
         <div key={groupName} className="pg26-dyn-group">
-          <div className="pg26-dyn-group-title">{groupName === '更多选项'
-            ? t('params.group_more_options')
-            : groupName === '高级设置' ? t('params.group_advanced') : groupName}</div>
+          <div className="pg26-dyn-group-title">{formatGroupLabel(groupName)}</div>
           <div className="pg26-dyn-section">{groupParams.map(renderParamControl)}</div>
         </div>
       ))}

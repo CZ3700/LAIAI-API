@@ -98,7 +98,7 @@
   "streamFailed": "Phản hồi bị gián đoạn. Hãy kiểm tra kết nối và thử lại.",
   "submitting": "Đang gửi",
   "swap": "Hoán đổi",
-  "taskLinkFailed": "Đã gửi tác vụ {{id}} nhưng không thể liên kết. Đừng gửi lại.",
+  "taskLinkFailed": "Đã gửi yêu cầu tạo video. Đang liên kết với tác phẩm của bạn. Đừng tải lại trang hoặc gửi lại.",
   "taskMissing": "Tác vụ không tồn tại hoặc đã hết hạn.",
   "transcribe": "Chép lời",
   "transcript": "Bản chép lời",

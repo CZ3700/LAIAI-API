@@ -299,11 +299,11 @@ function guessRefKind(url: string, preferred?: UsedReferenceKind): UsedReference
 function ioGroupLabel(key: string, portLabel?: string): string {
   if (portLabel?.trim()) return localizeSchemePhrase(portLabel.trim());
   const k = key.toLowerCase();
-  if (k.includes('start_frame') || k.includes('first_frame')) return i18n.t('playground_2026:first_frame', '首帧');
-  if (k.includes('end_frame') || k.includes('last_frame')) return i18n.t('playground_2026:last_frame', '尾帧');
-  if (k.includes('video')) return i18n.t('playground_2026:reference_video', '参考视频');
-  if (k.includes('audio')) return i18n.t('playground_2026:reference_audio', '参考音频');
-  return i18n.t('playground_2026:reference_image', '参考图');
+  if (k.includes('start_frame') || k.includes('first_frame')) return i18n.t('studio:params.io_start_frame', '首帧');
+  if (k.includes('end_frame') || k.includes('last_frame')) return i18n.t('studio:params.io_last_frame', '尾帧');
+  if (k.includes('video')) return i18n.t('studio:params.io_label_ref_video', '参考视频');
+  if (k.includes('audio')) return i18n.t('studio:params.io_label_ref_audio', '参考音频');
+  return i18n.t('studio:params.io_label_ref_image', '参考图');
 }
 
 function preferredKindFromPort(port: SchemePort): UsedReferenceKind | undefined {
@@ -419,9 +419,9 @@ export function listGenerationDetailRows(
       const refs = getReferenceUrls(stored);
       const refLabel =
         !label || label === '参考图'
-          ? i18n.t('playground_2026:reference_image', '参考图')
+          ? i18n.t('studio:params.io_label_ref_image', '参考图')
           : localizeSchemePhrase(label);
-      if (refs.length) push(key, refLabel, i18n.t('playground_2026:items_count_suffix', '{{count}} 张', { count: refs.length }), true);
+      if (refs.length) push(key, refLabel, i18n.t('studio:params.items_count_suffix', '{{count}} 张', { count: refs.length }), true);
       continue;
     }
     push(key, label || key, values[key]);

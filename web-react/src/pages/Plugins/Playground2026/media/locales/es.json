@@ -98,7 +98,7 @@
   "streamFailed": "Respuesta interrumpida. Revisa tu conexión e inténtalo de nuevo.",
   "submitting": "Enviando",
   "swap": "Intercambiar",
-  "taskLinkFailed": "La tarea {{id}} se envió pero no se pudo vincular. No la vuelvas a enviar.",
+  "taskLinkFailed": "Vídeo enviado. Estamos vinculándolo a tus obras. No actualices la página ni vuelvas a enviarlo.",
   "taskMissing": "La tarea no existe o ya caducó.",
   "transcribe": "Transcribir",
   "transcript": "Transcripción",

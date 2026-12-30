@@ -98,7 +98,7 @@
   "streamFailed": "Reply interrupted. Check your connection and try again.",
   "submitting": "Submitting",
   "swap": "Swap",
-  "taskLinkFailed": "Task {{id}} was submitted but couldn’t be linked. Don’t submit it again.",
+  "taskLinkFailed": "Video submitted. Linking it to your work. Please don’t refresh or submit again.",
   "taskMissing": "Task not found or expired.",
   "transcribe": "Transcribe",
   "transcript": "Transcript",

@@ -98,7 +98,7 @@
   "streamFailed": "Resposta interrompida. Verifique a conexão e tente novamente.",
   "submitting": "Enviando",
   "swap": "Inverter",
-  "taskLinkFailed": "A tarefa {{id}} foi enviada, mas não pôde ser vinculada. Não reenvie.",
+  "taskLinkFailed": "Vídeo enviado. Estamos vinculando o vídeo às suas criações. Não atualize a página nem envie de novo.",
   "taskMissing": "Tarefa não encontrada ou expirada.",
   "transcribe": "Transcrever",
   "transcript": "Transcrição",

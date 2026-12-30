@@ -5,6 +5,7 @@ import type { UserNavModuleId } from '../../components/scheme/userNavModules';
 import type { pgApi, PGAsset, PGSkill, WFCanvasData, WFNode } from '../services/pg2026Api';
 import { buildEnhancePayload, enhanceVariant, buildImagePayload, buildVideoPayload, imageOptions, imageTool, schemeValues } from '../services/mediaPayload.ts';
 import { isRelayContentUrl, mediaError, readImageResults, readMediaTask, wasCanceled } from '../services/mediaResults.ts';
+import { saveVideoReceipt, videoReceipt, type PendingVideo } from '../services/taskSettlement.ts';
 import { usableSkill } from '../library/libraryModel.ts';
 import { collectAncestors, portsMatch, topologicalSort } from './workflowGraph.ts';
 
@@ -147,7 +148,7 @@ interface RunOptions {
   workflowId: number;
   storageConfigured: boolean;
   onAsset: (asset: PGAsset) => void;
-  onPending: (asset: PGAsset) => void;
+  onPending: (asset: PendingVideo) => void;
   onState: (id: string, state: StepStatus, output?: StepOutput) => void;
   onWarning?: (code: string) => void;
   wait?: (signal: AbortSignal) => Promise<void>;
@@ -197,18 +198,20 @@ async function runVideo(submit: () => Promise<unknown>, record: NewAsset, node: 
   // Once submitted, keep the response alive long enough to record the task id.
   session?.throwIfAborted();
   let asset = await api.createAssetRecord({ ...record, status: 'pending' }, session);
-  let tracking = false;
+  let pending: PendingVideo | undefined;
   let linked = false;
   try {
     await link(asset, node, options);
     linked = true;
     signal.throwIfAborted();
     let task = readMediaTask(await submit());
-    if (task.status === 'pending') {
-      if (!task.id) throw new WorkflowProblem(node, 'noResult');
-      tracking = true;
-      asset = { ...asset, upstream_task_id: task.id };
-      await api.patchAssetRecord(asset.id, { upstream_task_id: task.id }, session);
+    if (task.status !== 'error') {
+      if (task.status === 'pending' && !task.id) throw new WorkflowProblem(node, 'noResult');
+      pending = videoReceipt(asset, task);
+      // Keep the task id even when the result is already complete. Workflows
+      // handle storage below so they can warn when only a temporary URL exists.
+      asset = await saveVideoReceipt(api, pending, false, session);
+      pending = task.status === 'pending' ? asset : undefined;
       // A local stop hands off this id. Do not send the provider a second
       // generation request if a later status read fails.
       for (let attempt = 0; task.status === 'pending'; attempt++) {
@@ -216,23 +219,27 @@ async function runVideo(submit: () => Promise<unknown>, record: NewAsset, node: 
         signal.throwIfAborted();
         await wait(signal);
         signal.throwIfAborted();
-        task = readMediaTask(await api.getTaskStatus(asset.upstream_task_id, signal));
+        task = readMediaTask(await api.getTaskStatus(asset.upstream_task_id, signal), asset.upstream_task_id);
       }
     }
     if (task.status === 'error') {
-      tracking = false;
+      pending = undefined;
       throw task.error ? new Error(task.error) : new WorkflowProblem(node, 'noResult');
     }
-    const output = signal.aborted
-      ? await api.patchAssetRecord(asset.id, { status: 'done', file_url: task.url }, session)
-      : await storeOutput(asset, task.url, options);
-    tracking = false;
+    let output = asset;
+    if (!signal.aborted) output = await storeOutput(asset, task.url, options);
+    else if (asset.status === 'pending') {
+      output = await api.patchAssetRecord(asset.id, { status: 'done', file_url: task.url }, session);
+    }
+    pending = undefined;
     options.onAsset(output);
     return output;
   } catch (error) {
     if (session?.aborted) throw error;
-    if (tracking) options.onPending(asset);
-    else {
+    if (pending) {
+      options.onPending(pending);
+      if (pending.pendingLink) throw new WorkflowProblem(node, 'stillPending');
+    } else if (asset.status !== 'done') {
       const error_message = error instanceof WorkflowProblem ? '' : mediaError(error, '');
       const failed = await api.patchAssetRecord(asset.id, { status: 'error', error_message }, session);
       if (linked) options.onAsset(failed);

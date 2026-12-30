@@ -3,15 +3,66 @@ import { isRelayContentUrl, mediaError, readMediaTask, wasCanceled } from './med
 
 type TaskApi = Pick<typeof pgApi, 'persistAsset' | 'patchAssetRecord'>;
 
+// Only the in-memory queue carries the complete patch. A successful write
+// replaces the entry with the server record.
+export type PendingVideo = PGAsset & {
+  pendingLink?: { upstream_task_id?: string; status?: 'done'; file_url?: string };
+};
+
+export function videoReceipt(asset: PGAsset, task: ReturnType<typeof readMediaTask>): PendingVideo {
+  return {
+    ...asset, upstream_task_id: task.id,
+    pendingLink: {
+      ...(task.id ? { upstream_task_id: task.id } : {}),
+      ...(task.status === 'done' ? { status: 'done', file_url: task.url } : {}),
+    },
+  };
+}
+
+// The tab can reload between the billable response and its acknowledgement.
+// Keep only opaque task ids and only look them up for a server-returned work
+// in the same organization and account. Never cache prompts or signed URLs.
+function receiptKey(asset: PGAsset) {
+  if (!asset.org_id || !asset.user_id || !asset.id ||
+      asset.source_type !== 'work' || asset.media_type !== 'video') return;
+  return `studio:receipt:${asset.org_id}:${asset.user_id}:${asset.id}`;
+}
+
+const taskId = /^[a-zA-Z0-9_-][a-zA-Z0-9._~-]{0,255}$/;
+
+function cacheReceipt(asset: PGAsset, id?: string) {
+  const key = receiptKey(asset);
+  if (!key) return;
+  try {
+    if (!id) sessionStorage.removeItem(key);
+    else if (taskId.test(id)) sessionStorage.setItem(key, id);
+  } catch { /* The in-memory queue also works without tab storage. */ }
+}
+
+function restoreReceipt(asset: PGAsset): PendingVideo | undefined {
+  if (asset.upstream_task_id) {
+    cacheReceipt(asset);
+    return asset;
+  }
+  const key = receiptKey(asset);
+  if (!key) return;
+  try {
+    const id = sessionStorage.getItem(key);
+    if (id && taskId.test(id)) return { ...asset, upstream_task_id: id, pendingLink: { upstream_task_id: id } };
+  } catch { /* Tab storage may be disabled. */ }
+}
+
 export async function recoverPending(
-  list: typeof pgApi.listAssets, register: (asset: PGAsset) => void, signal: AbortSignal,
+  list: typeof pgApi.listAssets, register: (asset: PendingVideo) => void, signal: AbortSignal,
 ) {
   for (let page = 1; ; page++) {
     const result = await list({ source: 'work', status: 'pending', per_page: 100, page }, signal);
     signal.throwIfAborted();
     if (!Array.isArray(result?.data)) throw new Error();
     for (const asset of result.data) {
-      if (asset.status === 'pending' && asset.upstream_task_id) register(asset);
+      if (asset.status !== 'pending') continue;
+      const receipt = restoreReceipt(asset);
+      if (receipt) register(receipt);
     }
     if (!result.data.length || page * (result.per_page || 100) >= result.total) break;
   }
@@ -30,6 +81,21 @@ async function persistOutput(api: TaskApi, asset: PGAsset, url: string, signal?:
     if (wasCanceled(error)) throw error;
     return null;
   }
+}
+
+// A timeout can happen before or after the database commits. Retry the
+// idempotent metadata only, including the URL for synchronous responses.
+export async function saveVideoReceipt(
+  api: TaskApi, asset: PendingVideo, storageConfigured: boolean, signal?: AbortSignal,
+): Promise<PGAsset> {
+  signal?.throwIfAborted();
+  const patch = asset.pendingLink;
+  if (!patch) return asset;
+  if (patch.upstream_task_id && !patch.file_url) cacheReceipt(asset, patch.upstream_task_id);
+  const linked = await api.patchAssetRecord(asset.id, patch, signal);
+  cacheReceipt(asset);
+  if (!storageConfigured || !patch.file_url) return linked;
+  return await persistOutput(api, linked, patch.file_url, signal) ?? linked;
 }
 
 // Returning false leaves a queued/running task in the poller. A write failure
@@ -56,7 +122,7 @@ export async function submitVideoTask(
   request: () => Promise<unknown>,
   metadata: Parameters<SubmissionApi['createAssetRecord']>[0],
   signal: AbortSignal,
-  register: (asset: PGAsset) => void,
+  register: (asset: PendingVideo) => void,
   fallback: string,
   storageConfigured = false,
 ) {
@@ -80,21 +146,14 @@ export async function submitVideoTask(
     }
     throw error;
   }
-  const patch = {
-    ...(task.id ? { upstream_task_id: task.id } : {}),
-    ...(task.status === 'done' ? { status: 'done', file_url: task.url } : {}),
-  };
+  const pending = videoReceipt(asset, task);
   let linked: PGAsset;
   try {
-    linked = await api.patchAssetRecord(asset.id, patch, signal);
+    linked = await saveVideoReceipt(api, pending, storageConfigured, signal);
   } catch (error) {
     if (wasCanceled(error) || signal.aborted) throw error;
-    const pending = { ...asset, upstream_task_id: task.id };
     register(pending);
     return { asset: pending, linked: false };
-  }
-  if (task.status === 'done' && storageConfigured) {
-    linked = await persistOutput(api, linked, task.url, signal) ?? linked;
   }
   register(linked);
   return { asset: linked, linked: true };

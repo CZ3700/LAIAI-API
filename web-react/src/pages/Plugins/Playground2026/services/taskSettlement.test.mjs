@@ -100,3 +100,147 @@ test('session loss during reservation prevents the billable request', async () =
   await assert.rejects(submitVideoTask(api, async () => { requested = true; }, {}, controller.signal, () => { }, 'failed'), { name: 'AbortError' });
   assert.equal(requested, false);
 });
+
+test('after a lost acknowledgement only the receipt is retried, so pending work survives a reload', async () => {
+  const { submitVideoTask, saveVideoReceipt } = await import('./taskSettlement.ts');
+  const record = { ...asset, upstream_task_id: '' };
+  const patches = [];
+  let queued;
+  let submissions = 0;
+  const api = {
+    createAssetRecord: async () => record,
+    patchAssetRecord: async (id, patch) => {
+      assert.equal(id, record.id);
+      patches.push(patch);
+      if (patches.length === 1) throw new Error('offline');
+      return Object.assign(record, patch);
+    },
+  };
+  const { signal } = new AbortController();
+  await submitVideoTask(api, async () => { submissions++; return { task_id: 'receipt' }; },
+    {}, signal, row => { queued = row; }, 'failed');
+  const linked = await saveVideoReceipt(api, queued, true, signal);
+  const restored = [];
+  await recoverPending(async () => ({ data: [record], total: 1 }), row => restored.push(row.upstream_task_id), signal);
+  assert.deepEqual(restored, ['receipt']);
+  assert.equal(await saveVideoReceipt(api, linked, true, signal), linked);
+  assert.deepEqual(patches, [{ upstream_task_id: 'receipt' }, { upstream_task_id: 'receipt' }]);
+  assert.equal(submissions, 1);
+});
+
+test('a synchronous URL-only result can be linked and stored without polling a missing task', async () => {
+  const { submitVideoTask, saveVideoReceipt } = await import('./taskSettlement.ts');
+  const url = 'https://example.test/v.mp4';
+  const record = { ...asset, upstream_task_id: '' };
+  let queued;
+  let attempts = 0;
+  const api = {
+    createAssetRecord: async () => record,
+    patchAssetRecord: async (_, patch) => {
+      if (!attempts++) throw new Error('offline');
+      assert.deepEqual(patch, { status: 'done', file_url: url });
+      return { ...record, ...patch };
+    },
+    persistAsset: async input => {
+      assert.equal(input.source_url, url);
+      return { persisted: true, file_url: 'https://stored.test/clip.mp4' };
+    },
+  };
+  const { signal } = new AbortController();
+  await submitVideoTask(api, async () => ({ url }), {}, signal, row => { queued = row; }, 'failed', true);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(saveVideoReceipt(api, queued, true, controller.signal), { name: 'AbortError' });
+  const linked = await saveVideoReceipt(api, queued, true, signal);
+  assert.equal(linked.status, 'done');
+  assert.equal(linked.file_url, 'https://stored.test/clip.mp4');
+  assert.equal(attempts, 2);
+});
+
+function receiptTab(t, blocked = false) {
+  const saved = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const tab = {
+    setItem: (key, value) => saved.set(key, value),
+    getItem: key => saved.get(key) ?? null,
+    removeItem: key => saved.delete(key),
+  };
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    get() {
+      if (blocked) throw new Error('disabled');
+      return tab;
+    },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
+    else delete globalThis.sessionStorage;
+  });
+  return saved;
+}
+
+const unlinked = {
+  ...asset, source_type: 'work', org_id: 11, user_id: 17, upstream_task_id: '',
+  prompt: 'private prompt', file_url: 'https://example.test/private',
+};
+
+async function reloadPending(rows) {
+  const pending = [];
+  await recoverPending(async () => ({ data: rows, total: rows.length }),
+    row => pending.push(row), new AbortController().signal);
+  return pending;
+}
+
+test('refresh during a failed write restores only this account’s matching pending work', async t => {
+  const { submitVideoTask, saveVideoReceipt } = await import('./taskSettlement.ts');
+  const tab = receiptTab(t);
+  let submissions = 0;
+  const api = {
+    createAssetRecord: async () => unlinked,
+    patchAssetRecord: async () => { throw new Error('disconnected'); },
+  };
+  const { signal } = new AbortController();
+  await submitVideoTask(api, async () => { submissions++; return { task_id: 'job-315' }; },
+    {}, signal, () => {}, 'failed');
+  assert.deepEqual([...tab.values()], ['job-315']);
+  assert.doesNotMatch([...tab.keys()].join(' '), /private/);
+  assert.deepEqual(await reloadPending([
+    { ...unlinked, org_id: 2 }, { ...unlinked, user_id: 2 }, { ...unlinked, id: 2 },
+    { ...unlinked, status: 'done' }, { ...unlinked, media_type: 'image' }, { ...unlinked, source_type: 'upload' },
+  ]), []);
+  const [pending] = await reloadPending([unlinked]);
+  assert.deepEqual(pending.pendingLink, { upstream_task_id: 'job-315' });
+  const linked = await saveVideoReceipt({
+    patchAssetRecord: async (id, patch) => {
+      assert.equal(id, unlinked.id);
+      return { ...unlinked, ...patch };
+    },
+  }, pending, false, signal);
+  assert.equal(linked.upstream_task_id, 'job-315');
+  assert.equal(tab.size, 0);
+  assert.equal(submissions, 1);
+});
+
+test('an acknowledged server task supersedes a stale receipt and URLs never enter tab storage', async t => {
+  const { saveVideoReceipt, videoReceipt } = await import('./taskSettlement.ts');
+  const tab = receiptTab(t);
+  const offline = { patchAssetRecord: async () => { throw new Error('offline'); } };
+  const remember = task => saveVideoReceipt(offline, videoReceipt(unlinked, task), false);
+  await assert.rejects(remember({ status: 'done', url: unlinked.file_url }), /offline/);
+  await assert.rejects(remember({ status: 'pending', id: unlinked.file_url }), /offline/);
+  assert.equal(tab.size, 0);
+  await assert.rejects(remember({ status: 'pending', id: 'job-old' }), /offline/);
+  assert.equal(tab.size, 1);
+  const authoritative = { ...unlinked, upstream_task_id: 'job-new' };
+  assert.deepEqual(await reloadPending([authoritative]), [authoritative]);
+  assert.equal(tab.size, 0);
+});
+
+test('disabled tab storage leaves the normal receipt write and poller usable', async t => {
+  const { saveVideoReceipt, videoReceipt } = await import('./taskSettlement.ts');
+  receiptTab(t, true);
+  const task = videoReceipt(unlinked, { status: 'pending', id: 'job' });
+  const api = { patchAssetRecord: async (_, patch) => ({ ...unlinked, ...patch }) };
+  const linked = await saveVideoReceipt(api, task, false);
+  assert.deepEqual(await reloadPending([unlinked, linked]), [linked]);
+});

@@ -1,5 +1,5 @@
 import { pgApi, type PGAsset } from './pg2026Api';
-import { submitVideoTask } from './taskSettlement';
+import { submitVideoTask, type PendingVideo } from './taskSettlement';
 import { inlineImageBlob, isRelayContentUrl } from './mediaResults';
 
 type RecordInput = Parameters<typeof pgApi.createAssetRecord>[0];
@@ -38,7 +38,7 @@ export async function submitVideo(
   request: () => Promise<unknown>,
   metadata: RecordInput,
   signal: AbortSignal,
-  register: (asset: PGAsset) => void,
+  register: (asset: PendingVideo) => void,
   fallback: string,
   storageConfigured = false,
 ) {

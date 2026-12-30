@@ -24,7 +24,9 @@ function videoModality(mode: string) {
 
 export default function VideosView() {
   const { t } = useTranslation('studio');
-  const { models, errorMappings, registerPendingTask, storageConfigured, bumpAssetsVersion, getSessionSignal } = usePlayground2026();
+  const {
+    models, errorMappings, registerPendingTask, linkingVideo, storageConfigured, bumpAssetsVersion, getSessionSignal,
+  } = usePlayground2026();
   const [mode, setMode] = useState('text2video');
   const [prompt, setPrompt] = useState('');
   const [references, setReferences] = useState<PGAsset[]>([]);
@@ -32,6 +34,8 @@ export default function VideosView() {
   const [last, setLast] = useState<PGAsset[]>([]);
   const [source, setSource] = useState<PGAsset[]>([]);
   const [busy, setBusy] = useState(false);
+  const [awaitingReceipt, setAwaitingReceipt] = useState(false);
+  const submitting = busy || (awaitingReceipt && linkingVideo);
   const [error, setError] = useState('');
   const lock = useRef(false);
   const modality = videoModality(mode);
@@ -68,7 +72,7 @@ export default function VideosView() {
   );
 
   const generate = async () => {
-    if (lock.current || !model || !ready || missing) return;
+    if (lock.current || submitting || !model || !ready || missing) return;
     if (!valid) return setError(t(mode === 'text2video' ? 'media.needPrompt' : 'media.sourceRequired'));
     const assets = [
       ...(isSource ? source : []),
@@ -94,7 +98,7 @@ export default function VideosView() {
         duration_seconds: Math.max(0, Number(payload.duration) || 0),
         param_values: { ...values, mode, reference_ids: assets.map(a => a.id) },
       }, signal, registerPendingTask, t('media.noTask'), storageConfigured);
-      if (!result.linked) setError(t('media.taskLinkFailed', { id: result.asset.upstream_task_id }));
+      setAwaitingReceipt(!result.linked);
     } catch (e) {
       if (!wasCanceled(e)) {
         setError(mediaError(e, t('media.generateFailed'), errorMappings));
@@ -135,8 +139,8 @@ export default function VideosView() {
       </div>
       <div className="pg26-studio-panel-foot">
         {error && <p className="pgm-warning" role="alert">{error}</p>}
-        <Button type="primary" block size="large" icon={<VideoCameraOutlined />} onClick={generate} loading={busy}
-          disabled={!ready || missing || !valid}>{busy ? t('media.submitting') : t('media.createVideo')}</Button>
+        <Button type="primary" block size="large" icon={<VideoCameraOutlined />} onClick={generate} loading={submitting}
+          disabled={submitting || !ready || missing || !valid}>{submitting ? t('media.submitting') : t('media.createVideo')}</Button>
       </div>
     </aside>
     <WorksStage type="video" onReuse={asset => setPrompt(asset.prompt)} />

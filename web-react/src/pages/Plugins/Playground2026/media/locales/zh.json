@@ -98,7 +98,7 @@
   "streamFailed": "回复中断，请检查网络后重试。",
   "submitting": "提交中",
   "swap": "互换",
-  "taskLinkFailed": "任务 {{id}} 已提交，但未能关联作品。请勿重复提交。",
+  "taskLinkFailed": "视频任务已提交，正在关联作品。请勿刷新或重复提交。",
   "taskMissing": "任务不存在或已过期。",
   "transcribe": "语音转写",
   "transcript": "转写结果",

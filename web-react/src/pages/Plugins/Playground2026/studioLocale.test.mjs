@@ -53,6 +53,25 @@ test('the localized preset names cover every official Go scheme and match only i
   assert.deepEqual(dictionaries.zh.presets, Object.fromEntries(entries));
 });
 
+test('dynamic scheme labels, hints, ports and connection errors use existing studio keys', () => {
+  const shared = name => read('../components/scheme/' + name + '.ts');
+  const utils = shared('schemeParamUtils');
+  const params = dictionaries.zh.params;
+  const missing = new Set();
+  for (const [, map] of utils.matchAll(/const \w*I18N\w*:[^\n]*= \{\n([\s\S]*?)\n\};/g)) {
+    for (const [, key] of map.matchAll(/: '(\w+)'/g)) if (!params[key]) missing.add(key);
+  }
+  const names = [...shared('flowSocketLabels').matchAll(/: '([\u4e00-\u9fff]+)'/g)].map(m => m[1]);
+  for (const name of names) if (!utils.includes("'" + name + "':")) missing.add(name);
+  for (const file of ['generationParams', 'schemeIo']) {
+    const source = shared(file);
+    for (const [, key] of source.matchAll(/i18n\.t\('([^']+)'/g)) {
+      if (!key.startsWith('studio:params.') || !params[key.slice('studio:params.'.length)]) missing.add(key);
+    }
+  }
+  assert.deepEqual([...missing], []);
+});
+
 test('scheme options and hints track the active language without altering custom labels', async () => {
   const i18n = i18next.createInstance();
   const resources = Object.fromEntries(uiLanguages.map(lang => [lang, { studio: dictionaries[lang] }]));
@@ -70,13 +89,18 @@ test('scheme options and hints track the active language without altering custom
     for (const line of defaults) {
       const key = line.match(/Key: "([^"]+)"/)?.[1];
       const label = line.match(/Label: "([^"]+)"/)?.[1];
-      const hint = line.match(/Hint: "([^"]+)"/)?.[1];
+      const hint = line.match(/(?:Hint|Description): "([^"]+)"/)?.[1];
       const spec = { key, label, hint };
       if (lang !== 'zh') {
         assert.ok(Object.values(params).includes(utils.formatParamLabel(spec)), lang + ' ' + label);
-        if (hint) assert.ok(Object.values(params).includes(utils.formatParamHint(spec)), lang + ' ' + hint);
       }
+      if (hint) assert.ok(Object.values(params).includes(utils.formatParamHint(spec)), lang + ' ' + hint);
     }
+    assert.equal(utils.formatGroupLabel('更多设置'), params.group_more_settings);
+    assert.equal(utils.formatGroupLabel('Advanced Options'), params.group_advanced_options);
+    assert.equal(utils.formatGroupLabel('Studio A'), 'Studio A');
+    assert.equal(utils.localizeSchemePhrase('源视频'), params.io_source_video);
+    assert.equal(utils.localizeSchemePhrase('Studio B'), 'Studio B');
     const custom = { key: 'quality', label: 'Studio A', hint: 'Custom A' };
     assert.equal(utils.formatParamLabel(custom), custom.label);
     assert.equal(utils.formatParamHint(custom), custom.hint);

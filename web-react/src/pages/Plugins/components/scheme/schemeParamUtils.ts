@@ -349,12 +349,25 @@ const GROUP_LABEL_I18N_KEYS: Record<string, string> = {
   'advanced options': 'group_advanced_options',
 };
 
+export function formatGroupLabel(name: string): string {
+  const raw = name.trim();
+  const group = Object.keys(DEFAULT_GROUP_LABELS).find(key =>
+    key === raw.toLowerCase() || DEFAULT_GROUP_LABELS[key] === raw);
+  return group ? i18n.t(`studio:params.${GROUP_LABEL_I18N_KEYS[group]}`, raw) : raw;
+}
+
 /** 图片/视频方案里写死的中文口名、特性名、节点名。简体原样，其它语言走语言包。 */
 const SCHEME_PHRASE_I18N: Record<string, string> = {
   '提示词': 'io_label_prompt',
   '反向提示词': 'io_label_negative',
   '参考图': 'io_label_ref_image',
   '参考视频': 'io_label_ref_video',
+  '源视频': 'io_source_video',
+  '输入': 'io_input',
+  '全景图': 'io_panorama',
+  '图片输出': 'io_image_output',
+  '视频输出': 'io_video_output',
+  '音频输出': 'io_audio_output',
   '参考音频': 'io_label_ref_audio',
   '图片列表': 'io_label_images',
   '视频': 'io_label_video',
@@ -404,6 +417,7 @@ const SCHEME_PHRASE_I18N: Record<string, string> = {
 };
 
 const EXACT_HINT_I18N: Record<string, string> = {
+  '把参考图拆成底图 + 透明图层；提示词可空': 'param_hint_layer_decomposition',
   '2.0 文生/图生/全能参考 4–15 秒，2.5 为 4–30 秒。仅编辑由模型自选时长（请求传 -1）；延长视频可选手动秒数': 'hint_duration_seedance',
   '-1 为智能时长；有视频输入时输入+输出总时长≤30秒': 'hint_duration_wan',
   '文生、全能参考可选固定比例。首帧/首尾帧、编辑、延长必须 adaptive': 'hint_ratio_seedance',
@@ -488,40 +502,18 @@ export const formatParamLabel = (param: SchemeParam): string => {
 export const formatParamHint = (param: SchemeParam): string | undefined => {
   const key = (param.key || '').trim().toLowerCase();
   const lowerLbl = (param.label || '').trim().toLowerCase();
-  const curLang = i18n.language || 'zh';
-  const isSimplified = curLang === 'zh' || curLang === 'zh-CN';
-
-  // 当非简体中文时，优先使用多语言说明；方案里写死的视频说明按原文对照
-  if (!isSimplified) {
-    const storedHint = (param.hint || param.description || '').trim();
-    if (storedHint && EXACT_HINT_I18N[storedHint]) {
-      return i18n.t(`studio:params.${EXACT_HINT_I18N[storedHint]}`, storedHint);
+  // Translate only known built-in copy, including legacy scheme descriptions.
+  // A site-specific hint always takes precedence over the generic field text.
+  const stored = param.hint?.trim() || param.description?.trim();
+  if (stored) {
+    if (Object.prototype.hasOwnProperty.call(EXACT_HINT_I18N, stored)) {
+      return i18n.t(`studio:params.${EXACT_HINT_I18N[stored]}`, stored);
     }
-    if (storedHint && storedHint !== DEFAULT_PARAM_HINTS[key]) return storedHint;
-    if (PARAM_HINT_I18N_KEYS[key]) {
-      return i18n.t(`studio:params.${PARAM_HINT_I18N_KEYS[key]}`, DEFAULT_PARAM_HINTS[key]);
-    }
-    if (PARAM_HINT_I18N_KEYS[lowerLbl]) {
-      return i18n.t(`studio:params.${PARAM_HINT_I18N_KEYS[lowerLbl]}`, DEFAULT_PARAM_HINTS[lowerLbl]);
-    }
-    if (isCountParam(param)) {
-      return i18n.t('studio:params.param_hint_count', 'Number of images generated per run');
-    }
+    if (stored !== DEFAULT_PARAM_HINTS[key]) return stored;
   }
-
-  if (param.hint && param.hint.trim()) {
-    return param.hint.trim();
-  }
-  if (param.description && param.description.trim()) {
-    return param.description.trim();
-  }
-
-  if (PARAM_HINT_I18N_KEYS[key]) {
-    return i18n.t(`studio:params.${PARAM_HINT_I18N_KEYS[key]}`, DEFAULT_PARAM_HINTS[key]);
-  }
-  if (PARAM_HINT_I18N_KEYS[lowerLbl]) {
-    return i18n.t(`studio:params.${PARAM_HINT_I18N_KEYS[lowerLbl]}`, DEFAULT_PARAM_HINTS[lowerLbl]);
-  }
-
-  return DEFAULT_PARAM_HINTS[key] || DEFAULT_PARAM_HINTS[lowerLbl];
+  const hintKey = PARAM_HINT_I18N_KEYS[key] || PARAM_HINT_I18N_KEYS[lowerLbl];
+  const fallback = DEFAULT_PARAM_HINTS[key] || DEFAULT_PARAM_HINTS[lowerLbl];
+  if (hintKey) return i18n.t(`studio:params.${hintKey}`, fallback);
+  if (isCountParam(param)) return i18n.t('studio:params.param_hint_count');
+  return fallback;
 };

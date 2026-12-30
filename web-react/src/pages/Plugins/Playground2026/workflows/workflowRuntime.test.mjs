@@ -78,6 +78,45 @@ test('video enhancement waits for actual result and never returns source as outp
   assert.equal(h.pending.length, 0);
 });
 
+test('immediate workflow video results retain their task id and secondary outputs after a reload', async () => {
+  const writes = [];
+  const h = harness({
+    createVideoEnhanceTask: async () => ({
+      id: 'v2', status: 'done', artifacts: [
+        { ordinal: 1, kind: 'video', url: '/v1/tasks/v2/artifacts/1/content' },
+        { ordinal: 2, kind: 'last_frame', url: '/v1/tasks/v2/artifacts/2/content' },
+      ],
+    }),
+    patchAssetRecord: async (id, patch) => {
+      writes.push(patch);
+      return { ...h.writes[0], id, ...patch };
+    },
+  });
+  await executeWorkflow(enhancement(), h);
+  assert.deepEqual(writes, [{ upstream_task_id: 'v2', status: 'done', file_url: '/v1/tasks/v2/artifacts/1/content' }]);
+  assert.equal(h.pending.length, 0);
+});
+
+test('a workflow links an accepted video again after a failed write without repeating the model call', async () => {
+  const { saveVideoReceipt } = await import('../services/taskSettlement.ts');
+  let submissions = 0;
+  let attempts = 0;
+  const h = harness({
+    createVideoEnhanceTask: async () => { submissions++; return { task_id: 'v3' }; },
+    patchAssetRecord: async (id, patch) => {
+      if (!attempts++) throw new Error('offline');
+      return { ...h.writes[0], id, ...patch };
+    },
+  });
+  await assert.rejects(executeWorkflow(enhancement(), h));
+  assert.equal(h.pending.length, 1);
+  const linked = await saveVideoReceipt(h.api, h.pending[0], false);
+  assert.equal(linked.upstream_task_id, 'v3');
+  assert.equal(linked.status, 'pending');
+  assert.equal(attempts, 2);
+  assert.equal(submissions, 1);
+});
+
 test('stopping skips later nodes and hands off the pending record for recovery', async () => {
   const h = harness({createVideoEnhanceTask: async () => ({ task_id:'abc' })});
   h.wait = async () => h.controller.abort();

@@ -98,7 +98,7 @@
   "streamFailed": "回覆中斷，請檢查網路後重試。",
   "submitting": "提交中",
   "swap": "互換",
-  "taskLinkFailed": "任務 {{id}} 已提交，但未能關聯作品。請勿重複提交。",
+  "taskLinkFailed": "影片任務已送出，正在關聯作品。請勿重新整理或重複送出。",
   "taskMissing": "任務不存在或已過期。",
   "transcribe": "語音轉寫",
   "transcript": "轉寫結果",
