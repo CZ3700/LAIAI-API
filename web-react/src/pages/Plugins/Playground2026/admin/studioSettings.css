@@ -1,0 +1,160 @@
+.studio-settings {
+  container: studio-admin / inline-size;
+  min-width: 0;
+  color: var(--ui-ink);
+}
+
+.studio-settings > header,
+.studio-admin-actions,
+.studio-settings-bar,
+.studio-settings-bar label,
+.studio-settings-error,
+.studio-save-status,
+.studio-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.studio-settings > header { justify-content: space-between; margin-bottom: 14px; }
+.studio-settings > header .ant-typography {
+  margin: 0;
+  font: 500 clamp(24px, 2.1vw, 34px)/1.35 var(--ui-serif);
+  letter-spacing: -.03em;
+}
+.studio-save-status { color: var(--ui-muted); font-size: 13px; gap: 5px; }
+.studio-save-status:empty { display: none; }
+.studio-settings-notice { color: var(--ui-success); font-size: 13px; }
+.studio-settings-loading { padding: 70px 0; text-align: center; }
+.studio-settings-error {
+  border-inline-start: 2px solid var(--ui-error);
+  color: var(--ui-error);
+  margin-block: 14px;
+  padding: 4px 12px;
+  overflow-wrap: anywhere;
+}
+.studio-settings .ant-tabs-tab small { color: var(--ui-muted); margin-left: 7px; font-variant-numeric: tabular-nums; }
+.studio-settings .ant-tabs-tab-active small { color: var(--ui-accent); }
+.studio-settings .ant-tabs-tab-btn { text-shadow: none !important; }
+.studio-settings-bar { margin: 4px 0 20px; }
+.studio-settings-bar .ant-input-affix-wrapper { width: min(360px, 100%); }
+.studio-settings-bar .ant-select { min-width: 164px; }
+.studio-settings-bar .ant-input-number { width: 148px; }
+.studio-admin-table td { overflow-wrap: anywhere; }
+.studio-admin-table code, .studio-admin-table small {
+  color: var(--ui-muted);
+  font-size: 12px;
+  display: block;
+  margin-top: 3px;
+}
+.studio-admin-table code { font-family: var(--mono); }
+.studio-admin-table .ant-input-number, .studio-full { width: 100%; min-width: 0; }
+.studio-admin-table .ant-table-tbody > tr > td { padding: 14px 10px; }
+.studio-row-actions { gap: 2px; flex-wrap: nowrap; }
+.studio-model-label { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.studio-model-label .ant-btn { color: var(--ui-muted); flex-shrink: 0; }
+.studio-model-settings { max-height: 62dvh; overflow-y: auto; padding: 2px 8px 3px 2px; }
+.studio-model-settings fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 16px;
+}
+.studio-model-settings legend {
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  font-size: 15px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--ui-line);
+}
+.studio-model-settings .ant-select { width: 100%; min-width: 0; }
+.studio-model-settings .ant-select-multiple { max-height: 150px; overflow-y: auto; }
+.studio-mini > span { display: none; }
+
+.studio-nav-list, .studio-settings-grid { max-width: 860px; }
+.studio-nav-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1.2fr) minmax(130px, 1.4fr) minmax(76px, .55fr) 86px;
+  align-items: center;
+  justify-items: start;
+  padding: 14px 4px;
+  gap: 14px;
+  border-bottom: 1px solid var(--ui-line);
+}
+.studio-nav-row strong { overflow-wrap: anywhere; }
+.studio-nav-head { color: var(--ui-muted); font-size: 13px; padding-top: 4px; }
+.studio-settings-grid {
+  display: grid;
+  gap: 22px;
+  grid-template-columns: minmax(0, 1fr);
+  margin-block: 12px;
+}
+.studio-settings-grid label { display: grid; gap: 8px; min-width: 0; font-size: 14px; }
+.studio-settings-grid label small { color: var(--ui-warning); font-size: 13px; }
+.studio-settings-grid .studio-toggle-row { display: flex; align-items: center; gap: 12px; }
+.studio-scheme-editor { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; max-height: 65dvh; overflow-y: auto; padding: 3px 8px 3px 3px; }
+.studio-scheme-editor textarea { font: 13px/1.6 var(--mono); }
+.studio-form-wide { grid-column: 1 / -1; }
+.studio-error-rule {
+  display: grid;
+  grid-template-columns: 1fr 1fr 2.7fr auto;
+  gap: 8px;
+  margin-bottom: 10px;
+  align-items: center;
+}
+
+@container studio-admin (max-width: 900px) {
+  .studio-settings > header { align-items: start; }
+  .studio-admin-actions, .studio-settings-bar { gap: 8px; }
+  .studio-admin-table .ant-table-content table,
+  .studio-admin-table tbody { display: block; }
+  .studio-admin-table colgroup, .studio-admin-table thead,
+  .studio-admin-table tr.ant-table-measure-row { display: none; }
+  .studio-admin-table .ant-table-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 16px;
+    padding: 16px;
+    border: 1px solid var(--ui-line);
+    border-radius: 8px;
+    margin-bottom: 10px;
+    background: var(--ui-panel);
+  }
+  .studio-admin-table .ant-table-tbody > tr.ant-table-row > td.ant-table-cell {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+  }
+  .studio-admin-table .ant-table-row > td:first-child { flex: 1 0 100%; }
+  .studio-admin-table .ant-table-row > td:has(.ant-select) { flex: 1 1 240px; }
+  .studio-admin-table .ant-table-row > td:last-child:has(.studio-row-actions) { margin-inline-start: auto; }
+  .studio-admin-table .ant-input-number { width: 90px; }
+  .studio-mini { display: grid; gap: 6px; justify-items: start; }
+  .studio-mini > span { display: inline; color: var(--ui-muted); font-size: 12px; }
+  .studio-error-rule { grid-template-columns: 1fr 1fr auto; padding-bottom: 14px; border-bottom: 1px solid var(--ui-line); }
+  .studio-error-rule > input:nth-child(3) { grid-row: 2; grid-column: 1 / -1; }
+}
+
+@container studio-admin (max-width: 570px) {
+  .studio-nav-head { display: none; }
+  .studio-nav-row:not(.studio-nav-head) { grid-template-columns: 1fr auto auto; gap: 8px; }
+  .studio-nav-row .ant-input-affix-wrapper { grid-row: 2; grid-column: 1 / -1; }
+  .studio-settings-bar .ant-input-affix-wrapper { width: 100%; }
+  .studio-settings .ant-tabs-nav .ant-tabs-tab { margin-inline: 0 20px; }
+  .studio-admin-actions .ant-btn { padding-inline: 10px; }
+  .studio-admin-table .ant-btn, .studio-nav-list .ant-btn { min-width: 36px; min-height: 36px; }
+  .studio-settings-bar .ant-select { width: 100%; }
+  .studio-settings-bar > .ant-btn, .studio-admin-actions > .ant-btn { min-height: 36px; }
+  .studio-settings-bar label { width: 100%; justify-content: space-between; }
+}
+
+@media (max-width: 520px) {
+  .studio-scheme-editor { grid-template-columns: minmax(0, 1fr); max-height: 58dvh; }
+  .studio-scheme-editor .ant-collapse-header { padding-inline: 0 !important; }
+}

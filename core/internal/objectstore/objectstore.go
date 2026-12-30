@@ -39,9 +39,19 @@ const (
 type UserFolder string
 
 const (
-	UserFolderKYC    UserFolder = "kyc"
-	UserFolderAvatar UserFolder = "avatar"
+	UserFolderKYC        UserFolder = "kyc"
+	UserFolderAvatar     UserFolder = "avatar"
+	UserFolderPlayground UserFolder = "playground"
 )
+
+// PresignedPut describes a client-side direct PUT upload URL and required headers.
+type PresignedPut struct {
+	UploadURL string            `json:"upload_url"`
+	FileURL   string            `json:"file_url"`
+	ObjectKey string            `json:"object_key"`
+	Headers   map[string]string `json:"headers"`
+	ExpiresIn int               `json:"expires_in"`
+}
 
 const (
 	usersDir = "users"
@@ -224,6 +234,72 @@ func (s *ObjectStore) UploadFile(ctx context.Context, objectKey string, data []b
 		return tosUploadFile(ctx, s.httpClient(), s.tosCfg, objectKey, data, contentType, tags)
 	}
 	return "", errors.New("object store not initialized")
+}
+
+// PresignPutURL generates a presigned PUT URL for direct client uploads to objectKey.
+func (s *ObjectStore) PresignPutURL(objectKey, contentType string, expires time.Duration) (PresignedPut, error) {
+	if s == nil {
+		return PresignedPut{}, errors.New("object store not initialized")
+	}
+	if expires <= 0 {
+		expires = 15 * time.Minute
+	}
+	expires = min(max(expires, 60*time.Second), 3600*time.Second)
+	now := time.Now().UTC()
+	if s.kind == KindCOS && s.cosCfg != nil {
+		return s.cosCfg.PresignPutURL(objectKey, contentType, expires, now)
+	}
+	if s.tosCfg != nil {
+		return s.tosCfg.PresignPutURL(objectKey, contentType, expires, now)
+	}
+	return PresignedPut{}, errors.New("object store not initialized")
+}
+
+// PresignGetURL generates a presigned GET URL for private-bucket reads of objectKey.
+func (s *ObjectStore) PresignGetURL(objectKey string, expires time.Duration) (string, error) {
+	if s == nil {
+		return "", errors.New("object store not initialized")
+	}
+	if expires <= 0 {
+		expires = time.Hour
+	}
+	expires = min(max(expires, 60*time.Second), 3600*time.Second)
+	now := time.Now().UTC()
+	if s.kind == KindCOS && s.cosCfg != nil {
+		return s.cosCfg.PresignGetURL(objectKey, expires, now)
+	}
+	if s.tosCfg != nil {
+		return s.tosCfg.PresignGetURL(objectKey, expires, now)
+	}
+	return "", errors.New("object store not initialized")
+}
+
+// ResolveReadableURL returns a signed GET URL when objectKey or fallbackURL belongs to this store.
+// Non-bucket external URLs and signing errors pass through fallbackURL unchanged.
+func (s *ObjectStore) ResolveReadableURL(objectKey, fallbackURL string, expires time.Duration) string {
+	rawURL := strings.TrimSpace(fallbackURL)
+	if s == nil {
+		return rawURL
+	}
+	key := strings.TrimSpace(objectKey)
+	if key == "" && rawURL != "" {
+		// Strip query string before matching canonical store URL prefixes.
+		base := rawURL
+		if qIdx := strings.IndexByte(base, '?'); qIdx >= 0 {
+			base = base[:qIdx]
+		}
+		if extracted, ok := s.ExtractObjectKey(base); ok {
+			key = extracted
+		}
+	}
+	if key == "" {
+		return rawURL
+	}
+	signed, err := s.PresignGetURL(key, expires)
+	if err != nil || signed == "" {
+		return rawURL
+	}
+	return signed
 }
 
 // DeleteFile deletes objectKey; HTTP 404 is treated as success.

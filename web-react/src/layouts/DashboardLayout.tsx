@@ -35,7 +35,7 @@ import type { Announcement } from '../types';
 import { usePortalCraftCopy } from '../pages/Portal/portalCraftCopy';
 
 import ConsoleSearch from './ConsoleSearch';
-import { consoleMenu, currentPage, menuPages } from './consoleNavigation';
+import { consoleMenu, currentPage, menuPages, type Destination } from './consoleNavigation';
 import './dashboardLayout.css';
 
 interface OrgOption {
@@ -47,9 +47,21 @@ interface OrgOption {
 
 interface DashboardLayoutProps {
   mode: 'user' | 'admin';
+  workspace?: {
+    title: string;
+    items: ReturnType<typeof consoleMenu>;
+    currentKey: string;
+    compact?: boolean;
+    onCompactChange?: (value: boolean) => void;
+    shortcuts?: Destination[];
+    onAction: (key: string) => boolean;
+    beforeLeave: () => Promise<boolean>;
+    footer?: React.ReactNode;
+    children: React.ReactNode;
+  };
 }
 
-export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
+export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode, workspace }) => {
   const { themeMode, toggleTheme } = useThemeStore();
   const { settings, fetchSettings } = useSettingsStore();
   const { user, token, setUser, setAuth, logout } = useAuthStore();
@@ -66,7 +78,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   const navList = React.useRef<HTMLElement>(null);
   const [compact, setCompact] = useState<boolean>();
   const [navOpen, setNavOpen] = useState(false);
-  const collapsed = !isMobile && (compact ?? !(screens.lg ?? window.innerWidth >= 992));
+  const collapsed = !isMobile && (compact ?? workspace?.compact ?? !(screens.lg ?? window.innerWidth >= 992));
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
 
   useEffect(() => {
@@ -154,6 +166,8 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     };
   }, [setUser, token]);
 
+  const leaveCheck = React.useRef<(() => Promise<boolean>) | undefined>(undefined);
+  const beforeLeave = workspace?.beforeLeave ?? (() => leaveCheck.current?.() ?? Promise.resolve(true));
   const orgSwitch = React.useRef<AbortController | null>(null);
   useEffect(() => () => orgSwitch.current?.abort(), []);
 
@@ -163,6 +177,8 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     orgSwitch.current = controller;
     setSwitchingOrg(true);
     try {
+      if ((workspace || leaveCheck.current) && !await beforeLeave()) return;
+      if (controller.signal.aborted || token !== currentRequestToken()) return;
       const session = await switchOrganization(orgId, controller.signal);
       if (controller.signal.aborted) return;
       if (token !== currentRequestToken()) return;
@@ -177,16 +193,26 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    if ((workspace || leaveCheck.current) && !await beforeLeave()) return;
     logout();
     navigate(mode === 'admin' ? `/${adminPath}` : '/login');
   };
 
   const adminBase = mode === 'admin' ? `/${adminPath}` : '';
   const adminEntry = defaultAdminEntryPath(adminPath, user);
-  const items = useMemo(() => consoleMenu(t, adminBase, isSupportOnly, platRole === 'superadmin'), [adminBase, isSupportOnly, platRole, t]);
+  const standardItems = useMemo(() => consoleMenu(t, adminBase, isSupportOnly, platRole === 'superadmin'), [adminBase, isSupportOnly, platRole, t]);
+  const items = workspace?.items ?? standardItems;
   const pages = useMemo(() => menuPages(items), [items]);
-  const current = currentPage(pages, location.pathname, location.search, adminBase);
+  const searchPages = workspace
+    ? [
+      ...pages,
+      ...menuPages(standardItems).filter(page => !page.key.startsWith('/playground-2026/')),
+      ...(workspace.shortcuts ?? []),
+    ]
+    : pages;
+  const current = workspace ? pages.find(page => page.key === workspace.currentKey)
+    : currentPage(pages, location.pathname, location.search, adminBase);
   const [openKeys, setOpenKeys] = useState<string[]>(() => current?.parent ? [current.parent] : []);
 
   useEffect(() => {
@@ -228,6 +254,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   const outletCtx = useMemo(
     () => ({
       announcements,
+      leaveCheck,
       notifyConsolePageReady: () => {},
     }),
     [announcements],
@@ -236,18 +263,26 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   const switchLabel = mode === 'admin'
     ? t('menu.back_user_console', '用户控制台')
     : isSupportOnly ? t('menu.enter_support_admin', '客服工作台') : t('menu.enter_admin', '管理后台');
+  const footerLabel = workspace ? t('menu.back_user_console') : switchLabel;
   const switchPath = mode === 'admin' ? '/dashboard' : adminEntry;
-  const context = current?.section || (mode === 'admin' ? t('menu.badge_admin') : t('menu.badge_console'));
+  const context = workspace?.title || current?.section || (mode === 'admin' ? t('menu.badge_admin') : t('menu.badge_console'));
   const themeLabel = isLight ? t('theme.dark', '深色模式') : t('theme.light', '浅色模式');
   const userName = user?.nickname || user?.username || user?.email || t('dashboard.recent_activity_user');
   const roleLabel = isSupportOnly
     ? t('menu.role_support', '客服支持（只读）')
     : t(`menu.role_${platRole === 'user' ? 'member' : platRole}`);
 
-  const go = (path: string) => {
+  const go = async (path: string) => {
+    if ((workspace || leaveCheck.current) && !await beforeLeave()) return;
     setUserPopoverOpen(false);
     setNavOpen(false);
-    navigate(path);
+    if (!workspace?.onAction(path)) navigate(path);
+  };
+
+  const followLink = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    void go(event.currentTarget.pathname);
   };
 
   const brand = (
@@ -256,7 +291,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
       to="/home"
       aria-label={`${siteName} · ${nav.home}`}
       title={nav.home}
-      onClick={() => setNavOpen(false)}
+      onClick={followLink}
     >
       {settings?.site?.logo ? <img src={settings.site.logo} alt="" /> : <LaiaiBrandMark size={26} />}
       {!collapsed && <span>{siteName}</span>}
@@ -296,12 +331,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
             />
           </ConfigProvider>
         </nav>
-        {canAccessAdmin && (
+        {!collapsed && workspace?.footer}
+        {(workspace || canAccessAdmin) && (
           <div className="console-nav-footer">
-            <Tooltip title={collapsed ? switchLabel : null} placement="right">
-              <Link to={switchPath} aria-label={switchLabel} onClick={() => setNavOpen(false)}>
+            <Tooltip title={collapsed ? footerLabel : null} placement="right">
+              <Link to={workspace ? '/dashboard' : switchPath} aria-label={footerLabel} onClick={followLink}>
                 <ArrowLeftRight size={17} />
-                {!collapsed && <span>{switchLabel}</span>}
+                {!collapsed && <span>{footerLabel}</span>}
               </Link>
             </Tooltip>
           </div>
@@ -349,7 +385,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
   );
 
   return (
-    <Layout hasSider={!isMobile} className="laiai-console-shell">
+    <Layout hasSider={!isMobile} className="laiai-console-shell" data-workspace={workspace ? true : undefined}>
       {isMobile ? (
         <Drawer
           placement="left"
@@ -375,7 +411,13 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
               className="console-icon"
               aria-label={t('menu.toggle_sidebar', '切换侧栏')}
               aria-expanded={isMobile ? navOpen : !collapsed}
-              onClick={() => isMobile ? setNavOpen(!navOpen) : setCompact(!collapsed)}
+              onClick={() => {
+                if (isMobile) setNavOpen(!navOpen);
+                else {
+                  setCompact(!collapsed);
+                  workspace?.onCompactChange?.(!collapsed);
+                }
+              }}
             >
               {isMobile ? <MenuIcon /> : collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
             </button>
@@ -392,7 +434,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
               </div>
             )}
             <div className="console-tools">
-              <ConsoleSearch currentKey={current?.key} pages={pages} onSelect={go} />
+              <ConsoleSearch currentKey={current?.key} pages={searchPages} onSelect={go} />
               <AnnouncementCenter
                 key={user?.id}
                 account={String(user?.id || '')}
@@ -443,7 +485,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ mode }) => {
                 <Spin delay={150} />
               </div>
             }>
-              <Outlet context={outletCtx} />
+              {workspace?.children ?? <Outlet context={outletCtx} />}
             </React.Suspense>
           </ConfigProvider>
         </Layout.Content>

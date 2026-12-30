@@ -93,6 +93,7 @@
 		Referrer-Policy "no-referrer"
 		# CSP（审查 L6）：token 存于 JS storage，CSP 是 XSS 的关键兜底。
 		# Vite 产物无内联脚本；style 'unsafe-inline' 因 Tailwind 运行时注入需要。
+		# img-src 含 blob: 以预览创作中心本地图片和私有素材。
 		# img-src 含 https:：体验场生图结果可能是上游 CDN 的 https 图片 URL（非 base64），需允许内联显示；
 		# 图片是被动内容、不执行脚本，风险低。
 		#
@@ -109,12 +110,12 @@
 		# 扩到可读响应的 fetch——但本站 img-src 早已放行 https:（信标外泄本就存在），且 Vue 默认转义 +
 		# 无内联脚本，权衡后接受；若将来收紧，应改为「产物一律经平台代理 + connect-src 收回 'self'」，
 		# 前提是部署地与厂商存储网络可达（当前海外 VPS ↔ 国内 TOS 不可达，故做不到）。
-		Content-Security-Policy "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob: data: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+		Content-Security-Policy "default-src 'self'; img-src 'self' blob: data: https:; media-src 'self' blob: data: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
 		-Server
 	}
 
 	@gateway_plane {
-		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks /doubao/api/v3/* /vidu/ent/v2/* /hailuo/v2/* /hailuo/v1/* /kling/v1/* /kling/tasks /kling/text-to-video/* /kling/image-to-video/* /kling/omni-video/* /ali/api/v1/* /alibaba/api/v1/* /xai/v1/videos/* /jimeng/api/common/v3/* /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2 /google/v1beta/models/* /v1beta1/projects/* /vertex-ai/v1/projects/* /vertex-ai/v1beta1/projects/* /suno/* /fast/mj/* /relax/mj/* /turbo/mj/*
+		path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /api/v1/playground-2026/relay/* /api/v1/playground-2026/prompt-optimize /api/v1/playground-2026/assets/persist /v1/* /v1beta/* /anthropic/* /compatible-mode/* /compatible-api/* /mj/* /ent/v2/* /v2/* /text-to-video/* /image-to-video/* /omni-video/* /tasks /doubao/api/v3/* /vidu/ent/v2/* /hailuo/v2/* /hailuo/v1/* /kling/v1/* /kling/tasks /kling/text-to-video/* /kling/image-to-video/* /kling/omni-video/* /ali/api/v1/* /alibaba/api/v1/* /xai/v1/videos/* /jimeng/api/common/v3/* /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2 /google/v1beta/models/* /v1beta1/projects/* /vertex-ai/v1/projects/* /vertex-ai/v1beta1/projects/* /suno/* /fast/mj/* /relax/mj/* /turbo/mj/*
 	}
 	handle @gateway_plane {
 		import gateway_proxy
@@ -122,7 +123,7 @@
 
 	@control_plane {
 		path /healthz /readyz /api/*
-		not path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2
+		not path /api /api/v3/* /api/compatible/* /api/v1/services/* /api/v1/tools/* /api/v1/tools-sync/* /api/v1/tasks/* /api/v1/playground-2026/relay/* /api/v1/playground-2026/prompt-optimize /api/v1/playground-2026/assets/persist /api/common/v3/submit_task_v2 /api/common/v3/get_result_v2
 	}
 	handle @control_plane {
 		import control_proxy

@@ -39,11 +39,13 @@ class Carryover0153Tests(unittest.TestCase):
                           ["0"] if "duplicated" in sql else names["video_operations"]
                           if "video_operations" in sql else names["video_callback_hints"]):
             MODULE.prepare("fixture", target)
+            # Keep both attempts offline. A missing Docker daemon must not stand
+            # in for the check that refuses to replace a previous manifest.
+            with self.assertRaisesRegex(MODULE.GuardError, "private guard state already exists"):
+                MODULE.prepare("fixture", target)
         self.assertEqual(MODULE.load_manifest(target), names)
         if os.name != "nt":
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-        with self.assertRaises(MODULE.GuardError):
-            MODULE.prepare("fixture", target)
         target.write_text(json.dumps({"version": 1, "columns": {
             **names, "video_operations": ["id", "next_dispatch_at"]}}))
         with self.assertRaises(MODULE.GuardError):

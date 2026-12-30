@@ -3,13 +3,13 @@ import type { TFunction } from 'i18next';
 import {
   Activity, Boxes, ChartNoAxesCombined, ChartPie, CircleDollarSign,
   CircleUserRound, Cloud, CreditCard, Database, FileText, Film, Gift, Headset,
-  Image, Info, KeyRound, LayoutDashboard, ListFilter, Mail, Megaphone, RadioTower,
+  Image, Info, KeyRound, LayoutDashboard, ListFilter, Mail, Megaphone, Palette, RadioTower,
   Receipt, ScrollText, Settings2, ShieldCheck, SlidersHorizontal, Users, Wallet, Waypoints,
 } from 'lucide-react';
 
 type Page = { key: string; icon: ReactElement; label: string };
 type Section = { key: string; label: string; type?: 'group'; icon?: ReactElement; children: Page[] };
-export type Destination = Page & { section?: string; parent?: string };
+export type Destination = Page & { section?: string; parent?: string; keywords?: string };
 
 // 侧栏、当前位置和快捷搜索共用按角色过滤后的菜单，避免出现无权限的搜索结果。
 export function consoleMenu(
@@ -21,6 +21,7 @@ export function consoleMenu(
   if (!adminBase) {
     return [
       { key: '/dashboard', icon: <LayoutDashboard />, label: t('menu.dashboard', '概览') },
+      { key: '/playground-2026/home', icon: <Palette />, label: t('menu.playground_2026', '创作中心') },
       { key: '/apikeys', icon: <KeyRound />, label: t('menu.apikeys', 'API 令牌') },
       {
         key: 'usage',
@@ -115,6 +116,7 @@ export function consoleMenu(
       label: t('menu.site_settings', '站点设置'),
       children: [
         { key: `${adminBase}/settings`, icon: <Settings2 />, label: t('menu.system_settings', '基础与安全设置') },
+        { key: `${adminBase}/playground-config`, icon: <Palette />, label: t('menu.playground_config', '创作中心配置') },
         ...(superAdmin ? [{ key: `${adminBase}/message-notification`, icon: <Mail />, label: t('menu.message_notification', '消息通知配置') }] : []),
         ...(superAdmin ? [{ key: `${adminBase}/oauth-settings`, icon: <ShieldCheck />, label: t('menu.oauth_settings', '第三方登录(OAuth)') }] : []),
         { key: `${adminBase}/settings?tab=database`, icon: <Database />, label: t('menu.database_settings', '存储设置') },

@@ -203,15 +203,22 @@ func TestUsersKYCRedemptionsAnalytics(t *testing.T) {
 
 	// 6. User Analytics 9-key payload
 	var uOrg uint64
-	_ = db.Raw("SELECT org_id FROM org_members WHERE user_id = ? LIMIT 1", uID).Scan(&uOrg).Error
-	_ = db.Create(&invocation.Invocation{
+	if err := db.Raw("SELECT org_id FROM org_members WHERE user_id = ? LIMIT 1", uID).Scan(&uOrg).Error; err != nil {
+		t.Fatal(err)
+	}
+	// SQLite stores offsets as text. Match the UTC bounds of the raw usage query
+	// even when this fixture runs late in the day on a non-UTC development host.
+	if err := db.Create(&invocation.Invocation{
 		OrgID:     uOrg,
 		UserID:    &uID,
 		RequestID: "inv-analytics-1",
+		CreatedAt: srv.srv.now().UTC(),
 		Model:     "gpt-4o",
 		Status:    invocation.StatusSuccess,
 		CostUSD:   decimal.NewFromFloat(1.25),
-	}).Error
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
 	wAna, outAna := srv.do(t, http.MethodGet, "/api/v1/users/analytics", suTok, nil)
 	if wAna.Code != http.StatusOK {
 		t.Fatalf("GET /users/analytics = %d %v", wAna.Code, outAna)

@@ -1,6 +1,6 @@
 import { preferences } from './utils/preferences';
 import React, { Suspense, lazy, useEffect } from 'react';
-import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, Route, Routes, useLocation, useOutletContext } from 'react-router-dom';
 import useAuthStore from './store/auth';
 import useSettingsStore from './store/settings';
 import { PaymentReturn } from './pages/Console/PaymentReturn';
@@ -17,6 +17,7 @@ const PortalContact = lazy(() => import('./pages/Portal/PortalContact'));
 const ModelMarketplace = lazy(() => import('./pages/Plugins/ModelMarketplace/ModelMarketplace'));
 const RelayAPI = lazy(() => import('./pages/Plugins/DocsApi/RelayAPI'));
 const DocsManager = lazy(() => import('./pages/Plugins/DocsApi/DocsManager'));
+const Playground2026Shell = lazy(() => import('./pages/Plugins/Playground2026/Playground2026Shell'));
 
 // Shared & User Console Pages
 const Dashboard = lazy(() => import('./pages/Dashboard/Dashboard'));
@@ -41,6 +42,7 @@ const RechargeRecords = lazy(() => import('./pages/Finance/RechargeRecords'));
 const OrderDetails = lazy(() => import('./pages/Finance/OrderDetails'));
 const FinanceDataAnalysis = lazy(() => import('./pages/Finance/FinanceDataAnalysis'));
 const Settings = lazy(() => import('./pages/Admin/Settings'));
+const PlaygroundConfigPage = lazy(() => import('./pages/Admin/PlaygroundConfigPage'));
 const MessageNotification = lazy(() => import('./pages/Admin/MessageNotification'));
 const OAuthSettings = lazy(() => import('./pages/Admin/OAuthSettings'));
 const SystemAbout = lazy(() => import('./pages/Admin/SystemAbout'));
@@ -83,10 +85,11 @@ const RequireAuth: React.FC<{ children: React.ReactElement; admin?: boolean; adm
 
 const RequireFullAdmin: React.FC<{ adminPath: string; superOnly?: boolean }> = ({ adminPath, superOnly }) => {
   const { user } = useAuthStore();
+  const context = useOutletContext();
   if (superOnly ? !isSuperAdminUser(user) : !isFullAdminUser(user)) {
     return <Navigate to={defaultAdminEntryPath(adminPath, user)} replace />;
   }
-  return <Outlet />;
+  return <Outlet context={context} />;
 };
 
 const App: React.FC = () => {
@@ -119,6 +122,16 @@ const App: React.FC = () => {
         <Route path="/docs/:category/:id" element={<RelayAPI />} />
         <Route path="/console" element={<Navigate to="/dashboard" replace />} />
         <Route path="/console/*" element={<Navigate to="/dashboard" replace />} />
+
+        {/* 创作中心 2026 统一路由组（共享常驻外壳，切换子模块不卸载不闪屏） */}
+        <Route
+          path="/playground-2026/*"
+          element={
+            <RequireAuth adminPath={adminPath}>
+              <Playground2026Shell />
+            </RequireAuth>
+          }
+        />
 
         <Route element={<RequireAuth adminPath={adminPath}><DashboardLayout mode="user" /></RequireAuth>}>
           <Route path="/dashboard" element={<Dashboard />} />
@@ -193,6 +206,7 @@ const App: React.FC = () => {
               <Route path={`/${adminPath}/oauth-settings`} element={<OAuthSettings />} />
             </Route>
             <Route path={`/${adminPath}/settings`} element={<Settings />} />
+            <Route path={`/${adminPath}/playground-config`} element={<PlaygroundConfigPage />} />
             <Route path={`/${adminPath}/docs-manager`} element={<DocsManager />} />
             <Route path={`/${adminPath}/docs`} element={<Navigate to={`/${adminPath}/docs-manager`} replace />} />
             <Route path={`/${adminPath}/audit-logs`} element={<AuditLogsPage />} />

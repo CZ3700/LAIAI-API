@@ -24,7 +24,7 @@ export default function ConsoleSearch({ pages, currentKey, onSelect }: SearchPro
   const words = search.split(/\s+/);
   const results = pages.filter(page => {
     const aliases = page.key.endsWith('/apikeys') ? 'token api key' : '';
-    const text = `${page.label} ${page.key} ${page.section || ''} ${aliases}`.normalize('NFKC').toLowerCase();
+    const text = `${page.label} ${page.key} ${page.section || ''} ${page.keywords || ''} ${aliases}`.normalize('NFKC').toLowerCase();
     return words.every(word => text.includes(word));
   });
 

@@ -29,11 +29,11 @@ import (
 type Options struct {
 	VendorIngress  VendorIngress
 	ProtocolPolicy relay.ProtocolPolicy
-	AuthSecret  []byte               // session token HMAC（必填）
-	AdminToken  []byte               // X-Admin-Token；空 = admin API 整组禁用
-	Keyring     *crypto.Keyring      // 渠道凭证信封加密；nil = 渠道管理禁用
-	Recorder    *invocation.Recorder // 调用记录；nil = relay 不记录
-	TaskService *task.Service        // 异步任务服务；nil = 按默认构造（main 传入以共享轮询实例）
+	AuthSecret     []byte               // session token HMAC（必填）
+	AdminToken     []byte               // X-Admin-Token；空 = admin API 整组禁用
+	Keyring        *crypto.Keyring      // 渠道凭证信封加密；nil = 渠道管理禁用
+	Recorder       *invocation.Recorder // 调用记录；nil = relay 不记录
+	TaskService    *task.Service        // 异步任务服务；nil = 按默认构造（main 传入以共享轮询实例）
 	// AuthRateBurst：认证端点 per-IP 突发上限；0 = 生产默认 5。测试设大值绕开。
 	AuthRateBurst int
 	Mailer        mailer.Mailer // 邮件发送；nil = 邮件功能禁用（验证端点 503）
@@ -162,18 +162,18 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	s := &Server{
 		db: db, readDB: opts.ReadDB, role: role, secret: opts.AuthSecret,
 		adminToken: opts.AdminToken, keyring: opts.Keyring,
-		redisClient:         opts.RedisRateLimiter,
+		redisClient:          opts.RedisRateLimiter,
 		coordinationRequired: opts.RedisRateLimiter != nil || opts.Capacity.Shared || opts.Rates.LocalBatch > 0,
-		startedAt:           time.Now().UTC(),
-		listenAddr:          opts.ListenAddr,
-		isLeaderFn:          opts.IsLeader,
-		authLimiter:         newIPLimiter(rate.Every(time.Second), authBurst),
-		twofaLimiter:        newIPLimiter(rate.Every(time.Second), authBurst), // 与 auth 同档（生产默认 5）；测试设大值绕开
-		diagLimiter:         newIPLimiter(rate.Every(30*time.Second), 20),     // per-user 诊断配额（§4.8 对抗 review）：突发 20 后 2/min，抗 IP 轮换的账号侧封顶
-		log:                 log,
-		now:                 time.Now,
-		invRetentionDefault: opts.InvocationRetentionDays,
-		scheduleCh:          make(chan struct{}),
+		startedAt:            time.Now().UTC(),
+		listenAddr:           opts.ListenAddr,
+		isLeaderFn:           opts.IsLeader,
+		authLimiter:          newIPLimiter(rate.Every(time.Second), authBurst),
+		twofaLimiter:         newIPLimiter(rate.Every(time.Second), authBurst), // 与 auth 同档（生产默认 5）；测试设大值绕开
+		diagLimiter:          newIPLimiter(rate.Every(30*time.Second), 20),     // per-user 诊断配额（§4.8 对抗 review）：突发 20 后 2/min，抗 IP 轮换的账号侧封顶
+		log:                  log,
+		now:                  time.Now,
+		invRetentionDefault:  opts.InvocationRetentionDays,
+		scheduleCh:           make(chan struct{}),
 	}
 	s.initRuntimeIdentity(role, opts)
 	s.extensions = relay.NewExtensionStore(db)
@@ -635,6 +635,9 @@ func NewWithServer(db *gorm.DB, opts Options) (*gin.Engine, *Server) {
 	r.POST("/api/v1/relay/vendor-callback", bodyLimit(1<<20), s.taskService.HandleVendorCallback)
 	r.POST("/api/v1/relay/vendor-callback/:id", bodyLimit(1<<20), s.taskService.HandleVendorCallback)
 
+	if servesGateway {
+		s.registerPG2026Gateway(r)
+	}
 	if servesAdmin {
 		s.registerV1CompatRoutes(r)
 	}

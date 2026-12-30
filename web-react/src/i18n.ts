@@ -21,11 +21,15 @@ const consolePacks = import.meta.glob<Dictionary>([
   './pages/Admin/Marketing/locales/*.json',
 ], { import: 'default' });
 
-async function loadConsole(lang: string) {
-  const modules = Object.entries(consolePacks).filter(([path]) => path.endsWith('/' + lang + '.json'));
+const studioPacks = import.meta.glob<Dictionary>(
+  './pages/Plugins/Playground2026/*/locales/*.json', { import: 'default' },
+);
+
+async function loadSections(lang: string, packs: typeof consolePacks, prefix = '') {
+  const modules = Object.entries(packs).filter(([path]) => path.endsWith('/' + lang + '.json'));
   const entries = await Promise.all(modules.map(async ([path, load]) => {
     const section = path.split('/').slice(-3)[0].toLowerCase();
-    return ['ui_' + section, await load()] as const;
+    return [prefix + section, await load()] as const;
   }));
   return Object.fromEntries(entries);
 }
@@ -55,8 +59,11 @@ const backend: BackendModule = {
   init() {},
   read(language, namespace, done) {
     const code = resolveContentLang(language);
-    if (namespace === 'console') {
-      loadConsole(code).then(data => done(null, data)).catch(error => done(error, true));
+    if (namespace === 'console' || namespace === 'studio') {
+      const sections = namespace === 'studio'
+        ? loadSections(code, studioPacks)
+        : loadSections(code, consolePacks, 'ui_');
+      sections.then(data => done(null, data)).catch(error => done(error, true));
       return;
     }
     const pack = pending.get(code) || loadPack(code);
