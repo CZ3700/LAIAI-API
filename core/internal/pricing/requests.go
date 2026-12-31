@@ -9,6 +9,58 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// HasImageRate is used before the user has chosen a size, quality or
+// reference. Check the enabled tiers, not just the default text-to-image price.
+func (r *BillingRule) HasImageRate() bool {
+	if r == nil || r.BillingType != BillingTypeRequests {
+		return false
+	}
+	switch r.BillingRule {
+	case "standard", "fixed", "per_image":
+		return r.FixedRate.IsPositive()
+	case "image_size_pixel":
+		var tiers []SizeTier
+		if json.Unmarshal([]byte(r.PricingTiers), &tiers) == nil {
+			for _, q := range []string{"low", "medium", "high"} {
+				if rate, _, ok := maxSizeTierRate(tiers, q); ok && rate.IsPositive() {
+					return true
+				}
+			}
+		}
+	case "image_resolution", "image_resolution_io":
+		var tiers []ResolutionTier
+		if json.Unmarshal([]byte(r.PricingTiers), &tiers) == nil {
+			for _, tier := range tiers {
+				if tier.IsEnabled() && (tier.Rate.IsPositive() || r.BillingRule == "image_resolution_io" && tier.InputRate.IsPositive()) {
+					return true
+				}
+			}
+		}
+	case "volc_seedream_pro":
+		if r.PromptRate.IsPositive() {
+			return true
+		}
+		var tiers []VolcSeedreamTier
+		if json.Unmarshal([]byte(r.PricingTiers), &tiers) == nil {
+			for _, tier := range tiers {
+				if tier.IsEnabled() && (tier.Rate.IsPositive() || tier.LayerRate.IsPositive()) {
+					return true
+				}
+			}
+		}
+	case "vidu_image":
+		ext := parseExtMap(r.ExtendedConfig)
+		for _, key := range []string{"text", "img2img", "ref_1_3", "ref_4_7"} {
+			if _, rate, ok := lookupPriceTablePrefixMax(ext, key); ok && rate.IsPositive() {
+				return true
+			}
+		}
+	default:
+		return false
+	}
+	return r.FixedRate.IsPositive()
+}
+
 func pickResolutionTier(tiers []ResolutionTier, res string) (*ResolutionTier, bool) {
 	for i := range tiers {
 		if tiers[i].IsEnabled() && strings.EqualFold(tiers[i].Resolution, res) {

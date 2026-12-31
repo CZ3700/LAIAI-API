@@ -8,6 +8,7 @@ import { audioFiles, audioRequest, seedAudioMode, type RemoteOutput } from '../s
 import { audioMode, type AudioMode } from '../services/mediaPayload';
 import { isRelayContentUrl, mediaError, safeMediaUrl, wasCanceled } from '../services/mediaResults';
 import { storeGeneratedFile, storeRemoteMedia } from '../services/studioWorks';
+import { temporaryWork } from '../services/taskSettlement';
 import { voicesForModel } from '../composer/voices';
 import { VoiceLibraryBrowser, type StudioVoiceItem } from '../components/StudioPopovers';
 import { resolveModelVoicePolicy } from '../components/homeModeConfig';
@@ -155,7 +156,8 @@ export default function AudiosView() {
       if (Array.isArray(output)) {
         const saved = await Promise.allSettled(output.map(item =>
           storeRemoteMedia(item.url, { ...metadata, media_type: item.type }, storageConfigured, signal)));
-        if (saved.some(item => item.status === 'rejected' || !item.value)) setError(t('media.saveDownload'));
+        if (saved.some(item => item.status === 'rejected')) setError(t('media.saveDownload'));
+        else if (saved.some(item => item.status === 'fulfilled' && temporaryWork(item.value))) setError(t('media.temporaryLink'));
       } else if (storageConfigured) {
         try {
           await storeGeneratedFile(output.preview, { ...metadata, media_type: 'audio' }, signal);

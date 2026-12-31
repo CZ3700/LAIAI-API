@@ -28,6 +28,7 @@ export type { HandoffPayload } from './handoff';
 interface PG26ContextValue {
   loadingConfig: boolean;
   configError: boolean;
+  catalogUnavailable: boolean;
   reloadConfig: () => void;
   prefsState: ResourceState;
   albumsState: ResourceState;
@@ -120,6 +121,7 @@ const StudioSession: React.FC<React.PropsWithChildren> = ({ children }) => {
   const { data: storageStats, state: storageState, refresh: refreshStorageStats } = useResource(loadStorage, emptyStorage);
   const { data: library, state: skillsState, refresh: refreshSkills } = useResource(loadSkills, { categories: [], skills: [] });
   const storageConfigured = Boolean(config.data?.storage_configured);
+  const catalogUnavailable = Boolean(config.data?.catalog_unavailable);
   const models = useMemo(() => config.data?.models || [], [config.data]);
   const navModules = useMemo(() => config.data
     ? normalizeUserNavModules(config.data.user_nav_modules) : defaultUserNavModules(), [config.data]);
@@ -199,7 +201,7 @@ const StudioSession: React.FC<React.PropsWithChildren> = ({ children }) => {
     if (albumsState === 'error') void refreshAlbums();
     if (skillsState === 'error') void refreshSkills();
     if (pending.pendingState === 'error') pending.refreshPendingTasks();
-    if (config.state === 'error') void config.refresh();
+    if (config.state === 'error' || (catalogUnavailable && config.state !== 'loading')) void config.refresh();
   };
 
   const modelsByType = useCallback(
@@ -212,8 +214,10 @@ const StudioSession: React.FC<React.PropsWithChildren> = ({ children }) => {
   }, [handoff, navigate]);
 
   const value: PG26ContextValue = {
-    loadingConfig: config.state === 'loading',
-    configError: config.state === 'error',
+    // Keep the mounted editor and any unsaved inputs while retrying the catalog.
+    loadingConfig: !config.data && config.state === 'loading',
+    configError: !config.data && config.state === 'error',
+    catalogUnavailable,
     reloadConfig,
     getSessionSignal,
     prefsState,

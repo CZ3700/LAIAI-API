@@ -32,6 +32,48 @@ func mockTLSClient(srv *httptest.Server) *http.Client {
 	return c
 }
 
+func TestObjectFileSize(t *testing.T) {
+	for _, kind := range []string{"tos", "cos"} {
+		t.Run(kind, func(t *testing.T) {
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.Header.Get("Authorization") == "" {
+					t.Error("expected signed HEAD")
+					w.WriteHeader(403)
+					return
+				}
+				switch r.URL.Path {
+				case "/video/test.mp4":
+					w.Header().Set("Content-Length", "729")
+				case "/video/missing.mp4":
+					w.WriteHeader(404)
+				case "/video/unknown.mp4":
+					w.WriteHeader(200)
+				default:
+					w.WriteHeader(403)
+				}
+			}))
+			defer origin.Close()
+			store, ok := FromSettings(StorageSettings{DefaultProvider: kind, TOSAccessKey: "ak", TOSSecretKey: "sk", TOSRegion: "cn-beijing", TOSEndpoint: "https://tos-cn-beijing.volces.com", TOSBucket: "demo",
+				COSSecretID: "sid", COSSecretKey: "skey", COSEndpoint: "https://cos.ap-guangzhou.myqcloud.com", COSRegion: "ap-guangzhou", COSBucket: "demo-1250000000"})
+			if !ok {
+				t.Fatal("missing fixture")
+			}
+			store.SetHTTPClient(mockTLSClient(origin))
+			if n, err := store.FileSize(t.Context(), "video/test.mp4"); err != nil || n != 729 {
+				t.Fatalf("size=%d err=%v", n, err)
+			}
+			if _, err := store.FileSize(t.Context(), "video/missing.mp4"); err != ErrObjectNotFound {
+				t.Errorf("missing: %v", err)
+			}
+			for _, name := range []string{"unknown", "forbidden"} {
+				if _, err := store.FileSize(t.Context(), "video/"+name+".mp4"); err == nil || err == ErrObjectNotFound {
+					t.Errorf("%s error=%v", name, err)
+				}
+			}
+		})
+	}
+}
+
 func TestKeysURLsAndHelpers(t *testing.T) {
 	store, ok := FromSettings(StorageSettings{
 		DefaultProvider: "tos",

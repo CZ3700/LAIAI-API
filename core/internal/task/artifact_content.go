@@ -477,6 +477,9 @@ func (s *Service) writeArtifactResponse(c *gin.Context, t *Task, ordinal int, ki
 	}
 	n, err := io.Copy(c.Writer, src)
 	if err != nil || resp.ContentLength >= 0 && resp.ContentLength != n {
+		// Headers may already be committed. Notify in-process consumers, too,
+		// without exposing the transport error (it can contain a signed URL).
+		c.Abort()
 		s.Log.Warn("artifact download interrupted", "task", t.TaskID, "ordinal", ordinal)
 		return
 	}

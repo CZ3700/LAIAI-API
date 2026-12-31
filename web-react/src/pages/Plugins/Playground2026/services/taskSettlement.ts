@@ -68,18 +68,42 @@ export async function recoverPending(
   }
 }
 
-async function persistOutput(api: TaskApi, asset: PGAsset, url: string, signal?: AbortSignal) {
-  if (!/^https?:\/\//i.test(url) && !isRelayContentUrl(url)) return null;
+export function temporaryWork(asset: PGAsset) {
+  return asset.source_type === 'work' && asset.status === 'done' && !asset.object_key && !!asset.file_url;
+}
+
+export type ImageDownload = { id?: number; url: string };
+
+// Retire a fallback only once the gallery has a usable replacement. A failed
+// refresh or a different folder must not hide the provider's download URL.
+export function pendingDownloads(links: ImageDownload[], visible: PGAsset[]) {
+  if (!links.length || !visible.length) return links;
+  const ready = new Set(visible.filter(a => a.status === 'done' && a.file_url).map(a => a.id));
+  const remaining = links.filter(link => !link.id || !ready.has(link.id));
+  return remaining.length === links.length ? links : remaining;
+}
+
+type CopyResult = { asset: PGAsset; reason?: never } | { asset?: never; reason: string };
+
+// Copy the existing result only. A provider success and a durable copy are
+// separate outcomes, including when a concurrent tab already saved the file.
+export async function persistOutput(
+  api: Pick<TaskApi, 'persistAsset'>, asset: PGAsset, url: string, signal?: AbortSignal,
+): Promise<CopyResult> {
+  signal?.throwIfAborted();
+  if (asset.object_key) return { asset };
+  if (!/^https?:\/\//i.test(url) && !isRelayContentUrl(url)) return { reason: 'failed' };
   try {
     const stored = await api.persistAsset({ asset_id: asset.id, source_url: url, media_type: asset.media_type }, signal);
-    if (!stored?.persisted) return null;
-    return {
-      ...asset, file_url: stored.file_url || url,
-      file_size: stored.file_size || asset.file_size, object_key: stored.object_key || asset.object_key,
-    };
+    signal?.throwIfAborted();
+    if (!stored?.persisted) return { reason: stored?.reason || 'failed' };
+    return { asset: {
+      ...asset, status: 'done', file_url: stored.file_url || url,
+      file_size: stored.file_size ?? asset.file_size, object_key: stored.object_key || asset.object_key,
+    } };
   } catch (error) {
     if (wasCanceled(error)) throw error;
-    return null;
+    return { reason: 'failed' };
   }
 }
 
@@ -95,7 +119,7 @@ export async function saveVideoReceipt(
   const linked = await api.patchAssetRecord(asset.id, patch, signal);
   cacheReceipt(asset);
   if (!storageConfigured || !patch.file_url) return linked;
-  return await persistOutput(api, linked, patch.file_url, signal) ?? linked;
+  return (await persistOutput(api, linked, patch.file_url, signal)).asset ?? linked;
 }
 
 // Returning false leaves a queued/running task in the poller. A write failure
@@ -109,7 +133,7 @@ export async function settleTask(
     await api.patchAssetRecord(asset.id, { status: 'error', error_message: result.error || fallback }, signal);
     return true;
   }
-  if (storageConfigured && await persistOutput(api, asset, result.url, signal)) return true;
+  if (storageConfigured && (await persistOutput(api, asset, result.url, signal)).asset) return true;
   signal?.throwIfAborted();
   await api.patchAssetRecord(asset.id, { status: 'done', file_url: result.url }, signal);
   return true;

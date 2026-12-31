@@ -23,6 +23,18 @@ func mediaClass(c *gin.Context) string {
 	return "media"
 }
 
+func playgroundIngressClass(c *gin.Context) string {
+	switch c.FullPath() {
+	case pg2026RelayPrefix + "/v1/chat/completions":
+		return "decode"
+	case "/api/v1/playground-2026/prompt-optimize":
+		// The internal completion is always non-streaming.
+		return "interactive"
+	default:
+		return mediaClass(c)
+	}
+}
+
 func ingressClass(c *gin.Context) string {
 	path := c.FullPath()
 	if path == "" {
@@ -67,7 +79,7 @@ func invocationIngress(c *gin.Context, class string) bool {
 		return false
 	}
 	switch c.FullPath() {
-	case "/v1/responses/:id/cancel", "/suno/fetch", "/api", "/v1/plugin/:rid/assets":
+	case "/v1/responses/:id/cancel", "/suno/fetch", "/api", "/v1/plugin/:rid/assets", "/api/v1/playground-2026/assets/persist":
 		return false
 	}
 	return true
@@ -89,7 +101,13 @@ func inflightByClass(r *relay.Relay, classify func(*gin.Context) string) gin.Han
 			defer func() { r.EndIngress(status) }()
 		}
 		if r.Entrance != nil {
-			release, ok := r.EnterRequest(c, class)
+			var org uint64
+			if claims, ok := optionalClaims(c); ok {
+				// Studio is authenticated before admission. Its managed API
+				// key is created or rechecked only after a slot opens.
+				org = claims.OrgID
+			}
+			release, ok := r.EnterRequest(c, class, org)
 			if !ok {
 				status = http.StatusTooManyRequests
 				r.ObserveRejection(status)

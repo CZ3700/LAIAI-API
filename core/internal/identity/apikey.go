@@ -578,6 +578,44 @@ func PreVerifiedAPIKeyFromContext(ctx context.Context) (*APIKey, bool) {
 	return &cp, true
 }
 
+// PlaygroundCatalogScope reads only the routing fields for an active member.
+// Before the first generation the default scope has no key ID. It must never
+// be passed to a relay handler or used as a credential.
+func PlaygroundCatalogScope(ctx context.Context, db *gorm.DB, orgID, userID uint64, now time.Time) (*APIKey, error) {
+	if db == nil || orgID == 0 || userID == 0 {
+		return nil, ErrInvalidInput
+	}
+	grant := "0"
+	if db.Dialector.Name() == "postgres" {
+		grant = "(SELECT access_revision FROM route_generation WHERE singleton=1)"
+	}
+	var row struct {
+		ID, OrgID, GrantRevision         uint64
+		Status                           int8
+		GroupName, ModelLimits, AllowIPs string
+		ExpiresAt                        *time.Time
+	}
+	// Keep the same member/key ordering as EnsureManagedPlaygroundKey, including
+	// disabled rows. A disabled key must never fall back to a default scope.
+	err := db.WithContext(ctx).Raw(`SELECT m.org_id,k.id,k.status,k.expires_at,k.group_name,k.model_limits,k.allow_ips,`+grant+` AS grant_revision
+		FROM org_members m JOIN users u ON u.id=m.user_id AND u.status=1
+		JOIN organizations o ON o.id=m.org_id AND o.status=1
+		LEFT JOIN api_keys k ON k.org_id=m.org_id AND k.user_id=m.user_id AND k.only_playground_2026=1
+		WHERE m.org_id=? AND m.user_id=? ORDER BY k.status DESC,k.id ASC LIMIT 1`, orgID, userID).Scan(&row).Error
+	if err != nil {
+		return nil, err
+	}
+	if row.OrgID != orgID {
+		return nil, ErrNotActiveMember
+	}
+	if row.ID != 0 && (row.Status != StatusActive || row.ExpiresAt != nil && !now.Before(*row.ExpiresAt)) {
+		return nil, ErrKeyRevoked
+	}
+	return &APIKey{ID: row.ID, OrgID: orgID, UserID: &userID, GroupName: row.GroupName,
+		ModelLimits: row.ModelLimits, AllowIPs: row.AllowIPs, ExpiresAt: row.ExpiresAt,
+		VerifiedAccessRevision: row.GrantRevision}, nil
+}
+
 // EnsureManagedPlaygroundKey finds or atomically creates the user's zero-plaintext
 // managed API key for Playground 2026. The generated plaintext secret is discarded immediately.
 func EnsureManagedPlaygroundKey(ctx context.Context, db *gorm.DB, orgID, userID uint64, now time.Time) (*APIKey, error) {

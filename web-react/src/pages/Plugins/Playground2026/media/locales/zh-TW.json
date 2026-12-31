@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "部分圖片已失效或無法讀取。請重試，或在新對話中重新加入圖片。",
+  "temporaryLink": "暫時連結，請儘快下載。",
+  "storageQuota": "儲存空間不足，請先下載，再清出空間後重試。",
+  "temporaryNoStorage": "未啟用儲存空間，請儘快下載此作品。",
   "actionFailed": "操作失敗，請重試",
   "add": "新增",
   "attach": "新增圖片",

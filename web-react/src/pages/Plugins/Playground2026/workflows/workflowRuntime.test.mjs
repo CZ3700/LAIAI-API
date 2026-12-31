@@ -142,6 +142,18 @@ test('private relay results are previewable but cannot silently become a provide
   assert.equal(prepareWorkflow(workflow, catalog).length, 2);
 });
 
+test('disabled storage identifies temporary links without attempting a copy', async () => {
+  const h = harness({
+    generateImages: async () => ({ data: [{ url: 'https://tmp.invalid/media' }] }),
+    persistAsset: assert.fail,
+  });
+  const warnings = [];
+  h.onWarning = code => warnings.push(code);
+  await executeWorkflow(prepareWorkflow(template(0), catalog), h);
+  assert.deepEqual(warnings, ['temporary']);
+  assert.equal(h.output.get('n_preview_1').url, 'https://tmp.invalid/media');
+});
+
 test('temporary storage failures keep the upstream result and surface a warning', async () => {
   const h = harness({
     generateImages: async () => ({ data: [{ url: 'https://tmp.invalid/media' }] }),

@@ -158,7 +158,7 @@ func (r *Relay) handleImages(c *gin.Context, dashScopeOptIn bool) {
 		}
 		return checkImageConversion(rawMap, inputEncoding, target)
 	}
-	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, image: hosted, check: check})
+	view := r.pinMode(c, key, finish, modeDemand{model: model, mode: ModeImagesGenerations, image: hosted, imageInput: rawMap, check: check})
 	if view == nil {
 		return
 	}

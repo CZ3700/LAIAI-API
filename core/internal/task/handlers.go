@@ -23,11 +23,11 @@ import (
 // 与 relay 同款 API Key 认证；org 隔离在 Get 的查询谓词强制。
 
 type createReq struct {
-	xaiNative bool
+	xaiNative              bool
 	nonstandardVideoFields bool
-	Model   string         `json:"model" binding:"required"`
-	Content []any          `json:"content" binding:"required"`
-	RawBody map[string]any `json:"-"`
+	Model                  string         `json:"model" binding:"required"`
+	Content                []any          `json:"content" binding:"required"`
+	RawBody                map[string]any `json:"-"`
 	// Params：model/content 之外的全部顶层参数，原样透传上游（薄透传纪律——Seedance 2.0 的
 	// generate_audio/ratio/duration/watermark/resolution 等任务参数不做二次发明，真机验证 2026-07-05）。
 	// 计费安全：任务按上游 usage 结算且 hold 上界按 duration/resolution 感知估算（EstimateOutputTokens），
@@ -382,6 +382,7 @@ func (s *Service) HandleContent(c *gin.Context) {
 	c.Header("Cache-Control", "private, max-age=3600") // 产物含租户数据：private（对标 New API 的 public 有意收紧）
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, src); err != nil {
+		c.Abort()
 		s.Log.Warn("task content stream interrupted", "task", t.TaskID)
 	}
 }
@@ -435,6 +436,7 @@ func (s *Service) proxyDirectContent(c *gin.Context, t *Task, guarded *http.Clie
 	c.Header("Cache-Control", "private, max-age=3600")
 	c.Status(http.StatusOK)
 	if _, err := io.Copy(c.Writer, src); err != nil {
+		c.Abort()
 		s.Log.Warn("task direct content stream interrupted", "task", t.TaskID)
 	}
 }

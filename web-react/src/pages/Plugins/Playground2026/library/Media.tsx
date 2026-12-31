@@ -1,9 +1,10 @@
-import { LoadingOutlined, PictureOutlined, PlayCircleOutlined, SoundOutlined } from '@ant-design/icons';
+import { ClockCircleOutlined, LoadingOutlined, PictureOutlined, PlayCircleOutlined, SoundOutlined } from '@ant-design/icons';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useMediaSource, useMediaUrl } from '../media/useMediaUrl';
 import { isRelayContentUrl, safeMediaUrl } from '../services/mediaResults';
 import type { PGAsset, PGMediaType } from '../services/pg2026Api';
+import { temporaryWork } from '../services/taskSettlement';
 import './library.css';
 
 export function AssetThumb({ asset }: { asset: PGAsset }) {
@@ -26,6 +27,10 @@ export function AssetThumb({ asset }: { asset: PGAsset }) {
       {asset.status === 'pending' || asset.status === 'error' ? (
         <span className="pg26-lib-status" data-status={asset.status}>
           {asset.status === 'pending' && <LoadingOutlined />} {t('library.' + asset.status)}
+        </span>
+      ) : temporaryWork(asset) ? (
+        <span className="pg26-lib-status" title={t('media.temporaryLink')}>
+          <ClockCircleOutlined aria-label={t('media.temporaryLink')} />
         </span>
       ) : null}
     </span>

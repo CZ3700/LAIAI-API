@@ -65,6 +65,31 @@ func (r BillingRule) SupportsTranscription() bool {
 		(r.BillingRule == "standard" || r.BillingRule == "fixed") && r.FixedRate.IsPositive()
 }
 
+// Speech settlement has character count, request count and media duration,
+// but no text-token usage. A precharge cannot stand in for a missing rate.
+func (r BillingRule) SupportsSpeech() bool {
+	switch r.BillingType {
+	case BillingTypeRequests:
+		return r.SupportsTranscription() || r.BillingRule == "characters" && r.FixedRate.IsPositive()
+	case BillingTypeDuration:
+		switch r.BillingRule {
+		case "standard", "fixed":
+			return r.DurationRate.IsPositive()
+		case "volc_audio_gen":
+			if r.DurationRate.IsPositive() {
+				return true
+			}
+			ext := parseExtMap(r.ExtendedConfig)
+			for _, mode := range []string{"text", "ref_video", "ref_no_video", "dubbing", "separate"} {
+				if price, ok := lookupPriceTable(ext, mode); ok && price.IsPositive() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ModelRuleBinding 对应数据库表 model_rule_bindings。
 type ModelRuleBinding struct {
 	Model                 string          `gorm:"primaryKey;column:model" json:"model"`

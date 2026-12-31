@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from 'antd';
 import { EditOutlined, PictureOutlined } from '@ant-design/icons';
@@ -9,6 +9,7 @@ import { pgApi, type PGAsset } from '../services/pg2026Api';
 import { buildImagePayload, imageTool } from '../services/mediaPayload';
 import { isRelayContentUrl, mediaError, readImageResults, wasCanceled } from '../services/mediaResults';
 import { storeImage } from '../services/studioWorks';
+import { pendingDownloads, temporaryWork, type ImageDownload } from '../services/taskSettlement';
 import { ModelField, ParameterField, PromptField } from '../media/Controls';
 import { References } from '../media/References';
 import { WorksStage } from '../media/WorksStage';
@@ -25,7 +26,10 @@ export default function ImagesView() {
   const [refs, setRefs] = useState<PGAsset[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [temporary, setTemporary] = useState<string[]>([]);
+  const [temporary, setTemporary] = useState<ImageDownload[]>([]);
+  const onVisible = useCallback((works: PGAsset[]) => {
+    setTemporary(prev => pendingDownloads(prev, works));
+  }, []);
   const [recent, setRecent] = useState<number[]>([]);
   const lock = useRef(false);
   const incoming = useIncoming(h => {
@@ -62,7 +66,7 @@ export default function ImagesView() {
       const results = readImageResults(response, format);
       if (!results.length) throw new Error(mediaError(response, t('media.noResult')));
       const batch = 'image_' + Date.now();
-      const unsaved: string[] = [];
+      const downloads: ImageDownload[] = [];
       for (const [index, url] of results.entries()) {
         signal.throwIfAborted();
         try {
@@ -72,15 +76,18 @@ export default function ImagesView() {
             aspect_ratio: values.ratio || '', resolution: values.resolution || '',
             param_values: { ...values, reference_ids: refs.map(asset => asset.id) },
           }, storageConfigured, signal);
-          if (saved) setRecent(prev => [saved.id, ...prev]);
-          else unsaved.push(url);
+          if (saved) {
+            setRecent(prev => [saved.id, ...prev]);
+            if (temporaryWork(saved)) downloads.push({ id: saved.id, url });
+          } else downloads.push({ url });
         } catch (e) {
           if (wasCanceled(e)) throw e;
-          unsaved.push(url);
+          downloads.push({ url });
         }
       }
-      setTemporary(unsaved);
-      if (unsaved.length) setError(t('media.saveDownload'));
+      setTemporary(downloads);
+      if (downloads.some(link => !link.id)) setError(t('media.saveDownload'));
+      else if (downloads.length) setError(t(storageConfigured ? 'media.temporaryLink' : 'media.temporaryNoStorage'));
       bumpAssetsVersion();
       void refreshStorageStats();
     } catch (e) {
@@ -110,8 +117,8 @@ export default function ImagesView() {
           loading={busy} disabled={!ready || missing || !allowed || (requiresImage && !refs.length)}>{busy ? t('media.generating') : t('media.createImage')}</Button>
       </div>
     </aside>
-    <WorksStage type="image" hasPreview={temporary.length > 0} recentIds={recent} onReuse={asset => setPrompt(asset.prompt)}>
-      {temporary.length > 0 && <div className="pgm-temporary">{temporary.map((url, i) =>
+    <WorksStage type="image" hasPreview={temporary.length > 0} recentIds={recent} onVisible={onVisible} onReuse={asset => setPrompt(asset.prompt)}>
+      {temporary.length > 0 && <div className="pgm-temporary">{temporary.map(({ url }, i) =>
         <a key={i} href={url} target="_blank" rel="noreferrer" download={'image-' + (i + 1)}>
           <img src={url} alt={t('media.download')} />{t('media.download')}
         </a>)}</div>}

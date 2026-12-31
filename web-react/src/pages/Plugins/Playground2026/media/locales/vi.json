@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "Một số hình ảnh đã hết hạn hoặc không tải được. Hãy thử lại hoặc thêm ảnh vào cuộc trò chuyện mới.",
+  "temporaryLink": "Liên kết tạm thời. Hãy sớm tải tệp xuống.",
+  "storageQuota": "Đã hết dung lượng. Hãy tải tệp xuống, giải phóng dung lượng rồi thử lại.",
+  "temporaryNoStorage": "Bộ nhớ đang tắt. Hãy tải tệp xuống trước khi liên kết hết hạn.",
   "actionFailed": "Thao tác thất bại. Hãy thử lại.",
   "add": "Thêm",
   "attach": "Đính kèm ảnh",

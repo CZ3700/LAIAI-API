@@ -49,6 +49,7 @@ export interface PGSkill {
 
 export interface PGPublicConfig {
   models: PlaygroundModel[];
+  catalog_unavailable?: boolean;
   schemes: any[];
   user_nav_modules: UserNavModule[];
   prompt_presets: PGPromptPreset[];
@@ -267,6 +268,9 @@ export const pgApi = {
 
   patchAssetRecord: (id: number, payload: Record<string, any>, signal?: AbortSignal) =>
     request.patch(`${PG}/assets/records/${id}`, payload, { signal }) as Promise<PGAsset>,
+
+  resolveImages: (images: { asset_id?: number; url?: string }[], signal: AbortSignal) =>
+    request.post(`${PG}/assets/resolve-images`, { images }, { signal }) as Promise<{ data: string[] }>,
 
   deleteAsset: (id: number) => request.delete(`${PG}/assets/${id}`),
   batchDeleteAssets: (ids: number[]) => request.post(`${PG}/assets/batch-delete`, { ids }) as Promise<{ deleted: number }>,

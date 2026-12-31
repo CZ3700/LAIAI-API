@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "Uma imagem expirou ou não pôde ser carregada. Tente novamente ou adicione a imagem a uma nova conversa.",
+  "temporaryLink": "Link temporário. Baixe o arquivo em breve.",
+  "storageQuota": "Armazenamento cheio. Baixe o arquivo, libere espaço e tente novamente.",
+  "temporaryNoStorage": "Armazenamento desativado. Baixe o arquivo antes que o link expire.",
   "actionFailed": "A ação falhou. Tente novamente.",
   "add": "Adicionar",
   "attach": "Anexar imagens",

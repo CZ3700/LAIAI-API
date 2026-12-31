@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next';
 import { pgApi, type PGAlbum, type PGAsset } from '../services/pg2026Api';
 import { usePlayground2026 } from '../context/Playground2026Context';
 import { isRelayContentUrl, mediaError, mediaRatio } from '../services/mediaResults';
+import { persistOutput, temporaryWork } from '../services/taskSettlement';
 import { useMediaSource } from '../media/useMediaUrl';
 import { useTaskOutputs } from '../library/useTaskOutputs';
 import { MediaContent } from '../library/Media';
@@ -27,9 +28,10 @@ function Preview({ asset: initial, onClose, onChanged, onReuse, allowDelete = tr
   const { message } = App.useApp();
   const {
     albums, refreshAlbums, openTool, refreshStorageStats, bumpAssetsVersion, navModules,
-    modelsByType, forgetPendingTask, errorMappings, assetsVersion,
+    modelsByType, forgetPendingTask, errorMappings, assetsVersion, storageConfigured, getSessionSignal,
   } = usePlayground2026();
   const [asset, setAsset] = useState(initial);
+  const [copyError, setCopyError] = useState('');
   // A task may finish while the preview remains open. The session owns
   // polling, so only refresh its asset when the shared library changes.
   useEffect(() => {
@@ -59,6 +61,29 @@ function Preview({ asset: initial, onClose, onChanged, onReuse, allowDelete = tr
     bumpAssetsVersion();
     onChanged?.();
   };
+
+  // Secondary frames belong to the task. Only its primary work has an asset
+  // record we can update without replacing the user's selected output.
+  const primary = current === asset;
+  const temporary = temporaryWork(current);
+  const saveCopy = () => run(async () => {
+    setCopyError('');
+    const signal = getSessionSignal();
+    try {
+      const result = await persistOutput(pgApi, asset, asset.file_url, signal);
+      if (signal.aborted) return;
+      if (!result.asset?.object_key) {
+        setCopyError(result.reason === 'quota_exceeded' ? 'storageQuota' :
+          result.reason === 'storage_not_configured' ? 'temporaryNoStorage' : 'saveFailed');
+        return;
+      }
+      setAsset(result.asset);
+      void refreshStorageStats();
+      changed();
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+  });
 
   const favoriteAction = () => run(async () => {
     const response = await pgApi.toggleFavorite(asset.id);
@@ -137,6 +162,12 @@ function Preview({ asset: initial, onClose, onChanged, onReuse, allowDelete = tr
           {t('library.moreOutputsFail')} <Button type="link" onClick={output.retry}>{t('library.retry')}</Button>
         </div>}
         <div className="pg26-lib-note">{metadata.join(' · ')}</div>
+        {temporary && <div className="pg26-lib-copy" role="status">
+          <span>{primary && copyError ? t('media.' + copyError) :
+            t(storageConfigured ? 'media.temporaryLink' : 'media.temporaryNoStorage')}</span>
+          {primary && storageConfigured && copyError !== 'temporaryNoStorage' &&
+            <Button size="small" disabled={busy} onClick={saveCopy}>{t('media.retrySave')}</Button>}
+        </div>}
         {asset.prompt && (
           <div className="pg26-lib-prompt">
             <span>{asset.prompt}</span>

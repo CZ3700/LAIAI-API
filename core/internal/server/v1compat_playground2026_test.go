@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/laiai/laiai-next/core/internal/identity"
@@ -148,7 +149,7 @@ func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T)
 	f, db := setupRelayServer(t)
 	setupPG2026Tables(t, db)
 
-	// Seed a listed operational model so public-config maps it cleanly.
+	// A listing alone cannot authorize a member to use an unrouted model.
 	if err := db.Create(&pricing.ModelRuleBinding{
 		Model:       "doubao-seedream-5-5-test",
 		Mid:         "m-seedream-test",
@@ -176,8 +177,8 @@ func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T)
 	if wCfg.Code != http.StatusOK {
 		t.Fatalf("public-config = %d %v", wCfg.Code, cfgOut)
 	}
-	if models, ok := cfgOut["models"].([]any); !ok || len(models) == 0 {
-		t.Fatalf("expected mapped models in public-config, got %v", cfgOut["models"])
+	if models, ok := cfgOut["models"].([]any); !ok || len(models) != 0 {
+		t.Fatalf("unrouted model in public-config: %v", cfgOut["models"])
 	}
 
 	// 2. Asset record CRUD + favorite + custom album.
@@ -312,6 +313,42 @@ func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T)
 			t.Fatalf("presign upload: %d", w.Code)
 		}
 		payload["object_key"] = presigned["object_key"]
+		var bytes atomic.Int64
+		origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead || r.Header.Get("Authorization") == "" || !strings.HasSuffix(r.URL.Path, presigned["object_key"].(string)) {
+				t.Errorf("unexpected metadata request: %s", r.Method)
+				w.WriteHeader(403)
+				return
+			}
+			size := bytes.Load()
+			if size == 0 {
+				w.WriteHeader(404)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			w.WriteHeader(200)
+		}))
+		defer origin.Close()
+		client := origin.Client()
+		client.Transport = rewriteStorageTransport{base: client.Transport, host: strings.TrimPrefix(origin.URL, "https://")}
+		f.srv.storageHTTPClient = client
+		defer func() { f.srv.storageHTTPClient = nil }()
+		for _, failure := range []struct {
+			size int64
+			code int
+		}{{0, 404}, {330, 409}} {
+			bytes.Store(failure.size)
+			w, _ = f.do(t, http.MethodPost, assets+"/confirm", tokA, payload)
+			if w.Code != failure.code {
+				t.Errorf("confirm size=%d status=%d want=%d", failure.size, w.Code, failure.code)
+			}
+		}
+		var n int64
+		if err := db.Table("playground_2026_assets").Where("object_key=?", presigned["object_key"]).Count(&n).Error; err != nil || n != 0 {
+			t.Errorf("unconfirmed records=%d err=%v", n, err)
+		}
+		bytes.Store(100)
 		w, first := f.do(t, http.MethodPost, assets+"/confirm", tokA, payload)
 		if w.Code != http.StatusCreated {
 			t.Fatalf("first confirm: %d", w.Code)
@@ -331,13 +368,63 @@ func TestPlayground2026ConfigAssetsAlbumsConversationsAndIsolation(t *testing.T)
 		t.Fatalf("create conv = %d %v", wConv.Code, convOut)
 	}
 	convID, _ := convOut["id"].(string)
-	wMsg, _ := f.do(t, http.MethodPost, "/api/v1/playground-2026/conversations/"+convID+"/messages", tokA, map[string]any{
+	wMsg, msg := f.do(t, http.MethodPost, "/api/v1/playground-2026/conversations/"+convID+"/messages", tokA, map[string]any{
 		"role":    "user",
 		"content": "写一段15秒香水广告分镜",
+		"parts":   []any{map[string]any{"type": "image", "asset_id": assetID, "name": "hero.png", "url": "https://example.com/hero.png?expired=1"}},
 	})
 	if wMsg.Code != http.StatusCreated {
 		t.Fatalf("append msg = %d %s", wMsg.Code, wMsg.Body.String())
 	}
+
+	t.Run("chat_references", func(t *testing.T) {
+		const resolve = "/api/v1/playground-2026/assets/resolve-images"
+		if parts := msg["parts"].(string); strings.Contains(parts, "expired") || !strings.Contains(parts, "asset_id") {
+			t.Error("message should only store the stable image reference")
+		}
+		payload := map[string]any{"images": []any{map[string]any{"asset_id": assetID}, map[string]string{"url": "https://example.com/hero.png"}}}
+		w, result := f.do(t, http.MethodPost, resolve, tokA, payload)
+		if w.Code != 200 {
+			t.Fatalf("resolve: %d", w.Code)
+		}
+		if rows := result["data"].([]any); len(rows) != 2 || rows[0] != rows[1] || rows[0] != "https://example.com/hero.png" {
+			t.Fatal("image order or duplicate reference lost")
+		}
+		w, _ = f.do(t, http.MethodPost, resolve, tokB, payload)
+		if w.Code != 404 {
+			t.Errorf("other member: %d", w.Code)
+		}
+		w, _ = f.do(t, http.MethodPost, resolve, tokA, map[string]any{"images": make([]any, 101)})
+		if w.Code != 400 {
+			t.Errorf("oversized batch: %d", w.Code)
+		}
+
+		const key = "owner/image.png"
+		if err := db.Table("playground_2026_assets").Where("id=?", assetID).Update("object_key", key).Error; err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			db.Table("playground_2026_assets").Where("id=?", assetID).Updates(map[string]any{"object_key": "", "is_deleted": 0})
+		})
+		const prefix = "https://demo.tos-cn-beijing.volces.com/owner/image.png?"
+		payload["images"] = []any{map[string]any{"asset_id": assetID}, map[string]string{"url": prefix + "expired=1"}}
+		w, result = f.do(t, http.MethodPost, resolve, tokA, payload)
+		if w.Code != 200 {
+			t.Fatalf("resolve historical signed link: %d", w.Code)
+		}
+		for _, value := range result["data"].([]any) {
+			if url := value.(string); !strings.HasPrefix(url, prefix) || strings.Contains(url, "expired=1") {
+				t.Error("did not issue a fresh image link")
+			}
+		}
+		if err := db.Table("playground_2026_assets").Where("id=?", assetID).Update("is_deleted", 1).Error; err != nil {
+			t.Fatal(err)
+		}
+		w, _ = f.do(t, http.MethodPost, resolve, tokA, payload)
+		if w.Code != 404 {
+			t.Errorf("deleted reference: %d", w.Code)
+		}
+	})
 
 	// 5. Cross-tenant isolation: User B cannot read/delete User A's resources.
 	wBGet, _ := f.do(t, http.MethodGet, "/api/v1/playground-2026/conversations/"+convID, tokB, nil)
@@ -540,6 +627,42 @@ func TestPlayground2026RelayProxyUsesZeroPlaintextManagedKey(t *testing.T) {
 	if managed.Name != identity.ManagedPlaygroundKeyName || managed.KeyHash == "" || strings.HasPrefix(managed.KeyHash, "sk-") {
 		t.Fatalf("unexpected managed key fields: %+v", managed)
 	}
+
+	t.Run("managed token supports only status changes", func(t *testing.T) {
+		const tokens = "/api/v1/tokens"
+		id := strconv.FormatUint(managed.ID, 10)
+		path := tokens + "/" + id
+		w, out := f.do(t, http.MethodGet, tokens, userTok, nil)
+		rows, _ := out["data"].([]any)
+		found := false
+		for _, row := range rows {
+			item := row.(map[string]any)
+			if item["id"] == float64(managed.ID) {
+				found = item["only_playground_2026"] == float64(1)
+			}
+		}
+		if w.Code != 200 || !found {
+			t.Errorf("managed marker missing from list (status %d)", w.Code)
+		}
+		check := func(method, endpoint string, data map[string]any, want int) {
+			t.Helper()
+			w, _ := f.do(t, method, endpoint, userTok, data)
+			if w.Code != want {
+				t.Errorf("%s %s got %d want %d", method, endpoint, w.Code, want)
+			}
+		}
+		check("PUT", path, map[string]any{"name": "renamed", "is_active": 0}, 403)
+		check("PUT", path, map[string]any{"group_name": "auto"}, 403)
+		check("POST", path+"/reset-usage", nil, 403)
+		check("DELETE", path, nil, 403)
+		check("PUT", path, map[string]any{"is_active": 0}, 200)
+		check("DELETE", "/api/keys/"+id+"/purge", nil, 403)
+		check("PUT", path, map[string]any{"is_active": 1}, 200)
+		var after identity.APIKey
+		if err := db.First(&after, managed.ID).Error; err != nil || after.Status != 1 || after.GroupName != managed.GroupName || after.Name != managed.Name {
+			t.Errorf("dedicated token lost or altered, err=%v", err)
+		}
+	})
 
 	// Flush async recorder so the invocation log is committed before querying.
 	f.srv.relay.Rec.Close()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Popconfirm, Radio, Select, Spin } from 'antd';
 import { DeleteOutlined, HeartFilled, HeartOutlined, ReloadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
@@ -6,6 +6,7 @@ import { usePlayground2026 } from '../context/Playground2026Context';
 import { pgApi, type PGAsset, type PGMediaType } from '../services/pg2026Api';
 import { mediaRatio, mediaError, readMediaTask, wasCanceled } from '../services/mediaResults';
 import { AssetThumb, Media } from '../library/Media';
+import { temporaryWork } from '../services/taskSettlement';
 import MediaPreviewModal from '../components/MediaPreviewModal';
 import { useResource } from './useResource';
 import './media.css';
@@ -16,6 +17,7 @@ interface Props {
   children?: React.ReactNode;
   hasPreview?: boolean;
   onReuse?: (asset: PGAsset) => void;
+  onVisible?: (works: PGAsset[]) => void;
   enhanced?: boolean;
   onCompare?: (asset: PGAsset) => void;
 }
@@ -25,7 +27,7 @@ export function isEnhanced(asset: PGAsset) {
   catch { return false; }
 }
 
-export function WorksStage({ type, recentIds, children, hasPreview, onReuse, enhanced, onCompare }: Props) {
+export function WorksStage({ type, recentIds, children, hasPreview, onReuse, onVisible, enhanced, onCompare }: Props) {
   const { t, i18n } = useTranslation('studio');
   const { assetsVersion, bumpAssetsVersion, refreshStorageStats, refreshAlbums, getSessionSignal, errorMappings, forgetPendingTask } = usePlayground2026();
   const [scope, setScope] = useState<'work' | 'session' | 'upload' | 'favorites'>('work');
@@ -42,8 +44,10 @@ export function WorksStage({ type, recentIds, children, hasPreview, onReuse, enh
     return result;
   }, [type, scope, page, assetsVersion]);
   const { data, state, refresh } = useResource(load, { data: [], total: 0, page: 1, per_page: size });
-  const works: PGAsset[] = data.data.filter((a: PGAsset) =>
-    (!enhanced || isEnhanced(a)) && (scope !== 'session' || recentIds?.includes(a.id)));
+  const works = useMemo(() => data.data.filter((a: PGAsset) =>
+    (!enhanced || isEnhanced(a)) && (scope !== 'session' || recentIds?.includes(a.id))),
+    [data.data, enhanced, scope, recentIds]);
+  useEffect(() => { if (state === 'ready') onVisible?.(works); }, [state, onVisible, works]);
   const current = works.find(a => a.id === selected) || works[0];
   const stage = !enhanced && type === 'video' && view === 'stage';
   useEffect(() => {
@@ -116,6 +120,7 @@ export function WorksStage({ type, recentIds, children, hasPreview, onReuse, enh
           <span>{current.status === 'error' ? mediaError(current.error_message, t('media.noResult'), errorMappings) : t('media.generating')}</span>}
         <div className="pgm-row"><Button size="small" disabled={current.status !== 'done'} onClick={() => setPreview(current)}>{t('media.details')}</Button>
           <span>{[current.model_name, current.resolution, mediaRatio(current.aspect_ratio)].filter(Boolean).join(' · ')}</span></div>
+        {temporaryWork(current) && <div className="pg26-lib-note">{t('media.temporaryLink')}</div>}
       </div>}
       <div className={'pgm-works' + (type === 'audio' ? ' pgm-audio-list' : '')}>
         {works.map(a => <article key={a.id} className="pgm-work" data-current={stage && current?.id === a.id}>
@@ -125,6 +130,7 @@ export function WorksStage({ type, recentIds, children, hasPreview, onReuse, enh
             <span>{a.prompt || a.model_name || a.file_name}</span>
           </button>
           {type === 'audio' && a.file_url && <Media type="audio" src={a.file_url} />}
+          {type === 'audio' && temporaryWork(a) && <span className="pg26-lib-note">{t('media.temporaryLink')}</span>}
           {a.status === 'error' && <p className="pgm-warning">{mediaError(a.error_message, t('media.noResult'), errorMappings)}</p>}
           <div className="pgm-row">
             <time>{new Date(a.created_at).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric' })}</time>

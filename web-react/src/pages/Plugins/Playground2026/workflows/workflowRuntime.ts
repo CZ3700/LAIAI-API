@@ -5,7 +5,7 @@ import type { UserNavModuleId } from '../../components/scheme/userNavModules';
 import type { pgApi, PGAsset, PGSkill, WFCanvasData, WFNode } from '../services/pg2026Api';
 import { buildEnhancePayload, enhanceVariant, buildImagePayload, buildVideoPayload, imageOptions, imageTool, schemeValues } from '../services/mediaPayload.ts';
 import { isRelayContentUrl, mediaError, readImageResults, readMediaTask, wasCanceled } from '../services/mediaResults.ts';
-import { saveVideoReceipt, videoReceipt, type PendingVideo } from '../services/taskSettlement.ts';
+import { persistOutput, saveVideoReceipt, videoReceipt, type PendingVideo } from '../services/taskSettlement.ts';
 import { usableSkill } from '../library/libraryModel.ts';
 import { collectAncestors, portsMatch, topologicalSort } from './workflowGraph.ts';
 
@@ -176,18 +176,12 @@ async function link(record: PGAsset, node: WFNode, options: RunOptions) {
 async function storeOutput(asset: PGAsset, url: string, options: RunOptions): Promise<PGAsset> {
   const { api, storageConfigured, controller: { signal } } = options;
   signal.throwIfAborted();
-  if (storageConfigured && (/^https?:\/\//i.test(url) || isRelayContentUrl(url))) {
-    try {
-      const saved = await api.persistAsset({ asset_id: asset.id, source_url: url, media_type: asset.media_type }, signal);
-      if (saved.persisted && saved.file_url) {
-        return { ...asset, status: 'done', file_url: saved.file_url, file_size: saved.file_size || 0, object_key: saved.object_key || '' };
-      }
-    } catch (error) {
-      if (wasCanceled(error)) throw error;
-    }
-    options.onWarning?.('temporary');
+  if (storageConfigured) {
+    const { asset: saved } = await persistOutput(api, asset, url, signal);
+    if (saved) return saved;
   }
   signal.throwIfAborted();
+  options.onWarning?.('temporary');
   if (asset.status === 'pending') return api.patchAssetRecord(asset.id, { status: 'done', file_url: url }, signal);
   return asset;
 }

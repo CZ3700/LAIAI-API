@@ -149,9 +149,10 @@ type pg2026Catalog struct {
 }
 
 func (s *Server) pg2026LoadCatalog(c *gin.Context) (*pg2026Catalog, error) {
-	db := s.readOnly().WithContext(c.Request.Context())
+	// Read listing, mappings and settings from the same primary as routing.
+	db := s.db.WithContext(c.Request.Context())
 	settings, err := pg2026ReadSettings(
-		s.db.WithContext(c.Request.Context()),
+		db,
 		pg2026KeySchemes,
 		pg2026KeyModelOverrides,
 		pg2026KeyPromptOptimize,
@@ -236,6 +237,30 @@ func pg2026PromptModel(models []playground.PlaygroundModelView, target string) s
 	return ""
 }
 
+func (s *Server) pg2026MemberModels(ctx context.Context, key *identity.APIKey, catalog *pg2026Catalog, prompt bool) ([]playground.PlaygroundModelView, error) {
+	ent, err := identity.LoadEntitlements(s.db.WithContext(ctx), key.OrgID)
+	if err != nil {
+		return nil, err
+	}
+	models := s.pg2026VisibleModels(catalog, prompt)
+	endpoints := make(map[string]string, len(models))
+	for _, model := range models {
+		video := model.SchemeType == "video" || model.SchemeType == "video_enhance"
+		if model.SchemeType == "image" && !ent.FeatureImages || video && !ent.FeatureVideo {
+			continue
+		}
+		endpoints[model.ModelID] = model.Endpoint
+	}
+	available, err := s.relay.StudioCatalog(ctx, key, endpoints)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(models, func(model playground.PlaygroundModelView) bool {
+		_, ok := available[model.ModelID]
+		return !ok
+	}), nil
+}
+
 func (s *Server) v1PG2026PublicConfig(c *gin.Context) {
 	catalog, err := s.pg2026LoadCatalog(c)
 	if err != nil {
@@ -243,16 +268,43 @@ func (s *Server) v1PG2026PublicConfig(c *gin.Context) {
 		return
 	}
 	cfg := catalog.settings.promptConfig()
-	models := s.pg2026VisibleModels(catalog, cfg.Enabled)
+	// Assets and saved work remain accessible even when generation is disabled.
+	models := []playground.PlaygroundModelView{}
+	unavailable := s.relay == nil && len(catalog.bindings) > 0
+	if s.relay != nil && len(catalog.bindings) > 0 {
+		claims := mustClaims(c)
+		ctx := c.Request.Context()
+		key, err := identity.PlaygroundCatalogScope(ctx, s.db, claims.OrgID, claims.UserID, s.now().UTC())
+		if err == nil && key.AllowsIP(c.ClientIP()) {
+			ctx, err = s.relay.PinStudioRoute(ctx)
+			if err == nil {
+				models, err = s.pg2026MemberModels(ctx, key, catalog, cfg.Enabled)
+			}
+		}
+		if err != nil {
+			models = []playground.PlaygroundModelView{}
+			if !errors.Is(err, identity.ErrKeyRevoked) && !errors.Is(err, identity.ErrNotActiveMember) {
+				unavailable = true
+				s.Log().Warn("studio catalog unavailable", "org_id", claims.OrgID, "err", err)
+			}
+		}
+	}
+	promptEnabled := cfg.Enabled && pg2026PromptModel(models, cfg.ModelID) != ""
+	if !promptEnabled {
+		for i := range models {
+			models[i].PromptOptimize = &promptEnabled
+		}
+	}
 	navModules := catalog.settings.navModules()
 	_, storageOK := s.loadSystemObjectStore()
 	c.JSON(http.StatusOK, gin.H{
 		"models":                  models,
+		"catalog_unavailable":     unavailable,
 		"schemes":                 catalog.schemes,
 		"user_nav_modules":        navModules,
 		"prompt_presets":          playground.DefaultPromptPresets(),
 		"storage_configured":      storageOK,
-		"prompt_optimize_enabled": cfg.Enabled && pg2026PromptModel(models, cfg.ModelID) != "",
+		"prompt_optimize_enabled": promptEnabled,
 		"error_mappings":          catalog.settings.errorMappings(),
 		"default_quota_mb":        catalog.settings.quotaMB(),
 	})
@@ -670,6 +722,40 @@ func (s *Server) pg2026WriteAsset(ctx context.Context, row *playground.Asset, pa
 	})
 }
 
+// A lost COMMIT reply is not proof that the row was rolled back. Only known
+// pre-write rejections allow cleanup. For ambiguous outcomes use the primary
+// and retain the object if visibility is not yet conclusive.
+func (s *Server) pg2026CommitObject(ctx context.Context, store *objectstore.ObjectStore, row *playground.Asset, patch map[string]any, key string) error {
+	err := s.pg2026WriteAsset(ctx, row, patch)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errPG2026Stored) || errors.Is(err, errPG2026Quota) || errors.Is(err, gorm.ErrRecordNotFound) {
+		if store != nil {
+			s.pg2026RemoveUnreferenced(ctx, store, key)
+		}
+		return err
+	}
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	var committed playground.Asset
+	if check := s.db.WithContext(probe).Where("org_id=? AND user_id=? AND object_key=? AND is_deleted=0", row.OrgID, row.UserID, key).Take(&committed).Error; check == nil {
+		*row = committed
+		return nil
+	}
+	s.Log().Warn("studio object retained pending asset reconciliation", "org_id", row.OrgID, "asset_id", row.ID)
+	return err
+}
+
+func (s *Server) pg2026RemoveUnreferenced(ctx context.Context, store *objectstore.ObjectStore, key string) {
+	var refs int64
+	err := s.db.WithContext(ctx).Model(&playground.Asset{}).
+		Where("object_key = ? AND is_deleted = 0", key).Count(&refs).Error
+	if err == nil && refs == 0 {
+		_ = store.DeleteFile(ctx, key)
+	}
+}
+
 func pg2026AssetWriteError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, errPG2026Quota):
@@ -914,6 +1000,18 @@ func (s *Server) v1PG2026ConfirmUpload(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "invalid file_size")
 		return
 	}
+	size, err := store.FileSize(ctx, req.ObjectKey)
+	switch {
+	case errors.Is(err, objectstore.ErrObjectNotFound):
+		fail(c, http.StatusNotFound, "uploaded object not found")
+		return
+	case err != nil:
+		fail(c, http.StatusBadGateway, "failed to verify uploaded object")
+		return
+	case size != req.FileSize:
+		fail(c, http.StatusConflict, "uploaded object size does not match")
+		return
+	}
 	media := pg2026NormalizeMediaType(req.MediaType)
 	if media == "" {
 		media = pg2026MediaFromContentType(req.ContentType, req.FileName)
@@ -937,7 +1035,7 @@ func (s *Server) v1PG2026ConfirmUpload(c *gin.Context) {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	if err := s.pg2026WriteAsset(ctx, &row, nil); err != nil {
+	if err := s.pg2026CommitObject(ctx, nil, &row, nil, req.ObjectKey); err != nil {
 		pg2026AssetWriteError(c, err)
 		return
 	}
@@ -1014,8 +1112,7 @@ func (s *Server) v1PG2026UploadAsset(c *gin.Context) {
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
-	if err := s.pg2026WriteAsset(ctx, &row, nil); err != nil {
-		_ = store.DeleteFile(ctx, key)
+	if err := s.pg2026CommitObject(ctx, store, &row, nil, key); err != nil {
 		pg2026AssetWriteError(c, err)
 		return
 	}
@@ -1157,8 +1254,7 @@ func (s *Server) v1PG2026PersistAsset(c *gin.Context) {
 			"status": "done", "updated_at": now,
 		}
 	}
-	if err := s.pg2026WriteAsset(ctx, &row, patch); err != nil {
-		_ = store.DeleteFile(ctx, key)
+	if err := s.pg2026CommitObject(ctx, store, &row, patch, key); err != nil {
 		switch {
 		case errors.Is(err, errPG2026Stored):
 			respond()
@@ -1205,13 +1301,7 @@ func (s *Server) deletePG2026Assets(ctx context.Context, orgID, userID uint64, i
 	if len(keys) > 0 {
 		if store, ok := s.loadSystemObjectStore(); ok {
 			for _, key := range keys {
-				var refs int64
-				_ = s.readOnly().WithContext(ctx).Model(&playground.Asset{}).
-					Where("object_key = ? AND is_deleted = 0", key).
-					Count(&refs).Error
-				if refs == 0 {
-					_ = store.DeleteFile(ctx, key)
-				}
+				s.pg2026RemoveUnreferenced(ctx, store, key)
 			}
 		}
 	}
@@ -1497,7 +1587,7 @@ func (s *Server) v1PG2026ToggleFavorite(c *gin.Context) {
 func (s *Server) v1PG2026ListConversations(c *gin.Context) {
 	claims := mustClaims(c)
 	var rows []playground.Conversation
-	if err := s.readOnly().WithContext(c.Request.Context()).
+	if err := s.db.WithContext(c.Request.Context()).
 		Where("org_id = ? AND user_id = ?", claims.OrgID, claims.UserID).
 		Order("updated_at DESC").
 		Limit(100).
@@ -1541,7 +1631,8 @@ func (s *Server) v1PG2026GetConversation(c *gin.Context) {
 	claims := mustClaims(c)
 	convID := strings.TrimSpace(c.Param("id"))
 	ctx := c.Request.Context()
-	rdb := s.readOnly().WithContext(ctx)
+	// The next turn may be sent immediately after saving the previous one.
+	rdb := s.db.WithContext(ctx)
 	var conv playground.Conversation
 	if err := rdb.Where("id = ? AND org_id = ? AND user_id = ?", convID, claims.OrgID, claims.UserID).
 		First(&conv).Error; err != nil {
@@ -1549,9 +1640,12 @@ func (s *Server) v1PG2026GetConversation(c *gin.Context) {
 		return
 	}
 	var msgs []playground.ConversationMessage
-	_ = rdb.Where("conversation_id = ? AND user_id = ?", conv.ID, claims.UserID).
+	if err := rdb.Where("conversation_id = ? AND user_id = ?", conv.ID, claims.UserID).
 		Order("created_at ASC, id ASC").
-		Find(&msgs).Error
+		Find(&msgs).Error; err != nil {
+		fail(c, http.StatusInternalServerError, "failed to load conversation messages")
+		return
+	}
 	if msgs == nil {
 		msgs = []playground.ConversationMessage{}
 	}
@@ -1641,6 +1735,14 @@ func (s *Server) v1PG2026AppendMessage(c *gin.Context) {
 	}
 	partsJSON := "[]"
 	if req.Parts != nil {
+		// Asset-backed images are signed on demand, never store their expiring URLs.
+		items, _ := req.Parts.([]any)
+		for _, item := range items {
+			part, _ := item.(map[string]any)
+			if part["type"] == "image" && part["asset_id"] != nil {
+				delete(part, "url")
+			}
+		}
 		if b, err := json.Marshal(req.Parts); err == nil {
 			partsJSON = string(b)
 		}

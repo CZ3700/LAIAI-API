@@ -1,6 +1,45 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { settleTask, recoverPending } from './taskSettlement.ts';
+import { settleTask, recoverPending, persistOutput, temporaryWork, pendingDownloads } from './taskSettlement.ts';
+
+test('a temporary image stays downloadable until it is visible, regardless of filters and replica lag', () => {
+  const links = [{ url: 'inline' }, { id: 9, url: 'external' }, { id: 10, url: 'new' }];
+  assert.equal(pendingDownloads(links, []), links);
+  assert.equal(pendingDownloads(links, [{ id: 11, file_url: 'other', status: 'done' }]), links);
+  assert.equal(pendingDownloads(links, [{ id: 9, file_url: '', status: 'pending' }]), links);
+  const next = pendingDownloads(links, [{ id: 9, file_url: 'signed', status: 'done' }]);
+  assert.deepEqual(next, [links[0], links[2]]);
+  assert.equal(pendingDownloads(next, []), next);
+});
+
+test('temporary work is distinguishable from stored, pending and uploaded media', async () => {
+  const work = { id: 3, media_type: 'image', source_type: 'work', status: 'done', file_url: 'https://example.test/img' };
+  assert.ok(temporaryWork(work));
+  for (const patch of [{ status: 'pending' }, { source_type: 'upload' }, { object_key: 'img' }, { file_url: '' }]) {
+    assert.equal(temporaryWork({ ...work, ...patch }), false);
+  }
+  let requests = 0;
+  const api = { persistAsset: async input => {
+    requests++;
+    assert.deepEqual(input, { asset_id: 3, media_type: 'image', source_url: work.file_url });
+    return { persisted: true, file_url: 'https://example.test/saved', object_key: 'works/img', file_size: 65 };
+  }};
+  const { asset: saved } = await persistOutput(api, work, work.file_url);
+  assert.equal(saved.object_key, 'works/img');
+  assert.equal(temporaryWork(saved), false);
+  assert.equal((await persistOutput(api, saved, saved.file_url)).asset, saved);
+  assert.equal(requests, 1);
+});
+
+test('retrying a copy reports quota, disabled storage and unavailable sources without resubmitting', async () => {
+  for (const reason of ['quota_exceeded', 'storage_not_configured']) {
+    const api = { persistAsset: async () => ({ persisted: false, reason }) };
+    assert.equal((await persistOutput(api, asset, task.result_url)).reason, reason);
+  }
+  const api = { persistAsset: async () => { throw new Error('upstream unavailable'); } };
+  assert.equal((await persistOutput(api, asset, task.result_url)).reason, 'failed');
+  await assert.rejects(persistOutput(api, asset, task.result_url, AbortSignal.abort()), { name: 'AbortError' });
+});
 const asset = { id: 1, media_type: 'video', status: 'pending', upstream_task_id: 't1' };
 const task = { status: 'succeeded', result_url: 'https://example.test/v.mp4' };
 

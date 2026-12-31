@@ -30,7 +30,7 @@ export function useTaskOutputs(asset: PGAsset) {
   const current: PGAsset = alternate ? {
     ...asset,
     file_name: 'laiai-' + asset.id + '-' + item.kind + '-' + item.ordinal,
-    file_url: item.url,
+    file_url: item.url, object_key: '',
     media_type: item.kind === 'cover' || item.kind === 'last_frame' ? 'image' : item.kind,
     file_size: item.byte_size || 0,
     duration_seconds: (item.duration_ms || 0) / 1000,
