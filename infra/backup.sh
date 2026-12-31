@@ -10,7 +10,7 @@ dir=${BACKUP_DIR:-/var/backups/laiai}
 retain=${RETAIN:-14}
 [[ $retain =~ ^[1-9][0-9]{0,5}$ ]] || { echo 'invalid RETAIN' >&2; exit 2; }
 mkdir -p -- "$dir"
-chmod 700 -- "$dir"
+chmod -- 700 "$dir"
 out="$dir/laiai-$(date +%Y%m%d-%H%M%S).sql.gz"
 tmp=$(mktemp "$dir/.laiai-backup.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
