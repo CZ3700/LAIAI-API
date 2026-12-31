@@ -351,26 +351,10 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 }
 
 func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Channel, uint64, string, string, error) {
-	return s.loadContinuation(ctx, t, nil)
-}
-
-func (s *Service) loadContinuation(ctx context.Context, t *Task, reads *pollReads) (*relay.Channel, uint64, string, string, error) {
-	ch, err := reads.channel(ctx, t, func() (*relay.Channel, error) {
-		return relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
-	})
+	ch, err := s.loadPollChannel(ctx, t, nil)
 	if err != nil {
 		return nil, 0, "", "", errUnavailable
 	}
-	if t.ChannelConfigID != 0 {
-		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
-		if ch.SelectedConfigID != t.ChannelConfigID {
-			return nil, 0, "", "", errUnavailable
-		}
-	}
-	if !taskTargetMatches(t, ch) {
-		return nil, 0, "", "", errUnavailable
-	}
-	ch = ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel)
 	id, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil {
 		return nil, 0, "", "", errUnavailable
@@ -378,34 +362,55 @@ func (s *Service) loadContinuation(ctx context.Context, t *Task, reads *pollRead
 	return ch, id, credential, enc, nil
 }
 
+func (s *Service) loadPollChannel(ctx context.Context, t *Task, reads *pollReads) (*relay.Channel, error) {
+	ch, err := reads.channel(ctx, t, func() (*relay.Channel, error) {
+		return relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
+	})
+	if err != nil {
+		return nil, errUnavailable
+	}
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
+	}
+	if !taskTargetMatches(t, ch) {
+		return nil, errUnavailable
+	}
+	return ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel), nil
+}
+
 func (s *Service) readRemote(ctx context.Context, t *Task, reads *pollReads) (QueryResult, time.Duration, string) {
-	ch, credID, credential, enc, err := s.loadContinuation(ctx, t, reads)
+	ch, err := s.loadPollChannel(ctx, t, reads)
 	if err != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
-	fwd, err := s.fixedRoute(t, ch)
-	if err != nil {
-		return QueryResult{}, 0, "route_unavailable"
+	route, reason := s.resolvePollRoute(ctx, t, ch)
+	if reason != "" {
+		return QueryResult{}, 0, reason
 	}
-	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
-	if err != nil {
-		return QueryResult{}, 0, "adapter_unavailable"
-	}
-	ctx, err = s.authorizeVeo(ctx, ad, credID, credential)
+	ad := route.adapter
+	ctx, err = s.authorizeVeo(ctx, ad, route.id, route.credential)
 	if err != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
 	if _, ok := ad.(midjourneyTask); ok {
 		ad = midjourneyTask{mode: mjMode(parseTaskRequestMeta(t.RequestMetaJSON).InboundPath)}
 	}
-	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
+	req, err := buildTaskQueryRequest(ctx, ad, ch, route.forward, route.credential, t.UpstreamTaskID)
 	if err != nil {
 		return QueryResult{}, 0, "query_invalid"
 	}
-	if s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+	if route.direct == nil && s.validateDispatchCredential(ctx, ch, t.OrgID, route.id, t.dispatchModel(), route.enc) != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
-	slot, err := s.continuationSlot(ctx, t, ch, t.run.PollCount, credID, t.dispatchModel(), enc)
+	slot, err := s.checkedContinuationSlot(ctx, t, ch, t.run.PollCount, func(slot *dispatchSlot) error {
+		if route.direct != nil {
+			return route.direct.Validate(slot.Context, &slot.credential)
+		}
+		if usesNativeTask(ch.Provider, ch.Converter) && !s.acceptsNativeTask(slot.Context, t.OrgID, t.APIKeyID, t.TaskID) {
+			return relay.ErrAdapterUnavailable
+		}
+		return slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, route.id, t.dispatchModel(), route.enc)
+	})
 	if err != nil {
 		return QueryResult{}, 0, "dispatch_unavailable"
 	}
@@ -417,7 +422,7 @@ func (s *Service) readRemote(ctx context.Context, t *Task, reads *pollReads) (Qu
 		return QueryResult{}, 0, "query_unavailable"
 	}
 	defer resp.Body.Close()
-	slot.credential.Record(ctx, s.DB, ch, credID, t.dispatchModel(), enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, route.id, t.dispatchModel(), route.enc, resp)
 	after := retryAfter(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slot.outcome(resp, nil)
