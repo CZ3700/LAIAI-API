@@ -728,7 +728,7 @@ func TestChannelProbeAsyncAudioImageAndUsageLogBilling(t *testing.T) {
 func TestTranscriptionRuleSuggestion(t *testing.T) {
 	bills := []pricing.BillingRule{
 		{ID: 1, PID: "78511", BillingType: pricing.BillingTypeRequests, BillingRule: "characters", IsActive: 1},
-		{ID: 2, PID: "79321", BillingType: pricing.BillingTypeRequests, BillingRule: "standard", IsActive: 1},
+		{ID: 2, PID: "79321", BillingType: pricing.BillingTypeRequests, BillingRule: "standard", FixedRate: decimal.New(1, -1), IsActive: 1},
 	}
 	routes := []forward.ForwardRule{{ID: 3, EID: "12887", IsActive: 1, Category: "音频"}}
 	server := &Server{}
@@ -749,6 +749,11 @@ func TestTranscriptionRuleSuggestion(t *testing.T) {
 	bID, _ := server.matchRulesForProviderAndType("OpenAI", "音频", "whisper-1", "", "", bills[:1], routes)
 	if bID != 0 {
 		t.Fatal("a speech rule must not be substituted for a missing per-request price")
+	}
+	bills[1].FixedRate = decimal.Zero
+	bID, _ = server.matchRulesForProviderAndType("OpenAI", "音频", "whisper-1", "", "", bills, routes)
+	if bID != 0 {
+		t.Fatal("a per-request preset without a price must not be suggested")
 	}
 }
 

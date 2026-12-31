@@ -69,6 +69,13 @@ apply() {
 }
 layout() {
     db -v expected="$1" -f "$dir/pg-layout.sql"
+    db -f "$dir/pg-studio-readiness.sql" >"$work/studio-readiness"
+    grep -Fxq "database|on|f|16|$1|00$1" "$work/studio-readiness"
+    if [ "$1" -ge 28 ]; then
+        grep -Fxq 'studio|12|t|t' "$work/studio-readiness"
+    else
+        grep -Fxq 'studio|0||' "$work/studio-readiness"
+    fi
     if [ "$1" = 11 ]; then
         db -f "$dir/pg-activity.sql"
     else
