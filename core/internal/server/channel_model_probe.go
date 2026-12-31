@@ -249,7 +249,7 @@ func (s *Server) matchRulesForProviderAndType(
 			// Only suggest the site's per-request preset. Missing prices
 			// must not fall through to TTS or the first unrelated rule.
 			for _, rule := range billingRules {
-				if rule.IsActive == 1 && rule.PID == "79321" && rule.BillingType == pricing.BillingTypeRequests && rule.BillingRule == "standard" {
+				if rule.IsActive == 1 && rule.PID == "79321" && rule.SupportsTranscription() {
 					bID = rule.ID
 					break
 				}

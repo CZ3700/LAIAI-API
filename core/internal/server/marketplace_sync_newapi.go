@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -38,27 +39,27 @@ type newAPIPricingResponse struct {
 }
 
 type newAPIPricingVendor struct {
-	ID   uint64 `json:"id"`
-	Name string `json:"name"`
-	Icon string `json:"icon"`
+	ID   upstreamVendorID `json:"id"`
+	Name string           `json:"name"`
+	Icon string           `json:"icon"`
 }
 
 type newAPIPricingModel struct {
-	ModelName              string          `json:"model_name"`
-	QuotaType              int             `json:"quota_type"`
-	ModelRatio             decimal.Decimal `json:"model_ratio"`
-	ModelPrice             decimal.Decimal `json:"model_price"`
-	CompletionRatio        decimal.Decimal `json:"completion_ratio"`
-	CacheRatio             decimal.Decimal `json:"cache_ratio"`
-	CreateCacheRatio       decimal.Decimal `json:"create_cache_ratio"`
-	ImageRatio             decimal.Decimal `json:"image_ratio"`
-	SupportedEndpointTypes []string        `json:"supported_endpoint_types"`
-	VendorID               uint64          `json:"vendor_id"`
-	OwnerBy                string          `json:"owner_by"`
-	Description            string          `json:"description"`
-	Tags                   json.RawMessage `json:"tags"`
-	BillingMode            string          `json:"billing_mode"`
-	BillingExpr            string          `json:"billing_expr"`
+	ModelName              string           `json:"model_name"`
+	QuotaType              int              `json:"quota_type"`
+	ModelRatio             decimal.Decimal  `json:"model_ratio"`
+	ModelPrice             decimal.Decimal  `json:"model_price"`
+	CompletionRatio        decimal.Decimal  `json:"completion_ratio"`
+	CacheRatio             decimal.Decimal  `json:"cache_ratio"`
+	CreateCacheRatio       decimal.Decimal  `json:"create_cache_ratio"`
+	ImageRatio             decimal.Decimal  `json:"image_ratio"`
+	SupportedEndpointTypes []string         `json:"supported_endpoint_types"`
+	VendorID               upstreamVendorID `json:"vendor_id"`
+	OwnerBy                string           `json:"owner_by"`
+	Description            string           `json:"description"`
+	Tags                   json.RawMessage  `json:"tags"`
+	BillingMode            string           `json:"billing_mode"`
+	BillingExpr            string           `json:"billing_expr"`
 }
 
 type parsedExprTier struct {
@@ -661,6 +662,39 @@ func buildLegacyNewAPIBilling(m newAPIPricingModel, vendorName string, unitFacto
 	}, false
 }
 
+var (
+	newAPIFixedCall = regexp.MustCompile(`(?i)\bfixed\s*\(`)
+	newAPIFixedTier = regexp.MustCompile(`(?i)^tier\s*\(\s*(?:"[^"\\]*"|'[^'\\]*')\s*,\s*` +
+		`fixed\s*\(\s*([0-9]{1,12}(?:\.[0-9]{1,8})?|\.[0-9]{1,8})\s*\)\s*\)` +
+		`\s*(?:\*\s*(image_count))?$`)
+)
+
+// fixed() specifies an amount, not a token ratio. Only the explicit image
+// multiplier makes it per-image. Never substitute a placeholder model_ratio
+// for a conditional or mixed expression we cannot reproduce.
+func newAPIFixedBilling(m newAPIPricingModel) (*upstreamMarketplaceBilling, error) {
+	if !strings.EqualFold(strings.TrimSpace(m.BillingMode), "tiered_expr") || !newAPIFixedCall.MatchString(m.BillingExpr) {
+		return nil, nil
+	}
+	match := newAPIFixedTier.FindStringSubmatch(stripOuterParens(m.BillingExpr))
+	if match == nil {
+		return nil, errors.New("unsupported fixed pricing expression")
+	}
+	rate, err := decimal.NewFromString(match[1])
+	if err != nil || !rate.Equal(roundRate6(rate)) {
+		return nil, errors.New("fixed price is outside supported precision")
+	}
+	rule := "fixed"
+	if match[2] != "" {
+		rule = "per_image"
+	}
+	return &upstreamMarketplaceBilling{
+		BillingType: pricing.BillingTypeRequests,
+		BillingRule: rule,
+		FixedRate:   rate,
+	}, nil
+}
+
 func buildBillingFromNewAPIModel(m newAPIPricingModel, vendorName string, quotaPerUnit decimal.Decimal) (billing *upstreamMarketplaceBilling, isTiered bool, fellBackLegacy bool, invalid bool) {
 	if !quotaPerUnit.IsPositive() {
 		quotaPerUnit = defaultNewAPIQuotaPerUnit
@@ -837,20 +871,20 @@ func convertNewAPIPricingToMarketplace(raw []byte, quotaPerUnit decimal.Decimal)
 		return upstreamMarketplaceResponse{}, 0, 0, errors.New("newapi /api/pricing returned no models")
 	}
 
-	usedVendorIDs := make(map[uint64]bool, len(resp.Data))
+	usedVendorIDs := make(map[upstreamVendorID]bool, len(resp.Data))
 	for _, m := range resp.Data {
-		if m.VendorID > 0 && strings.TrimSpace(m.ModelName) != "" {
+		if m.VendorID != "" && strings.TrimSpace(m.ModelName) != "" {
 			usedVendorIDs[m.VendorID] = true
 		}
 	}
 
-	vendorByID := make(map[uint64]newAPIPricingVendor, len(resp.Vendors))
+	vendorByID := make(map[upstreamVendorID]newAPIPricingVendor, len(resp.Vendors))
 	providers := make([]upstreamMarketplaceProvider, 0, len(resp.Vendors))
 	for _, v := range resp.Vendors {
-		vendorByID[v.ID] = v
 		if !usedVendorIDs[v.ID] {
 			continue
 		}
+		vendorByID[v.ID] = v
 		provLogo := normalizeNewAPIIconSlug(v.Icon, v.Name, "")
 		if canonicalBrandKey(v.Name, "", provLogo) == "volcengine" {
 			provLogo = "volcengine"
@@ -881,12 +915,20 @@ func convertNewAPIPricingToMarketplace(raw []byte, quotaPerUnit decimal.Decimal)
 			provLogo = "volcengine"
 		}
 
-		billing, isTiered, fellBack, invalid := buildBillingFromNewAPIModel(m, vendorName, quotaPerUnit)
-		if isTiered {
-			tieredCount++
+		billing, err := newAPIFixedBilling(m)
+		if err != nil {
+			return upstreamMarketplaceResponse{}, 0, 0, fmt.Errorf("model %q: %w", modelID, err)
 		}
-		if fellBack {
-			fallbackLegacyCount++
+		var invalid bool
+		if billing == nil {
+			var isTiered, fellBack bool
+			billing, isTiered, fellBack, invalid = buildBillingFromNewAPIModel(m, vendorName, quotaPerUnit)
+			if isTiered {
+				tieredCount++
+			}
+			if fellBack {
+				fallbackLegacyCount++
+			}
 		}
 		typeName, typeNameEn := inferNewAPIModelType(m, billing)
 

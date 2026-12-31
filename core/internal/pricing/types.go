@@ -58,6 +58,13 @@ type BillingRule struct {
 
 func (BillingRule) TableName() string { return "billing_rules" }
 
+// Transcription is settled once per upload. No token, text length, image
+// count or billable duration is available in that settlement path.
+func (r BillingRule) SupportsTranscription() bool {
+	return r.BillingType == BillingTypeRequests &&
+		(r.BillingRule == "standard" || r.BillingRule == "fixed") && r.FixedRate.IsPositive()
+}
+
 // ModelRuleBinding 对应数据库表 model_rule_bindings。
 type ModelRuleBinding struct {
 	Model                 string          `gorm:"primaryKey;column:model" json:"model"`

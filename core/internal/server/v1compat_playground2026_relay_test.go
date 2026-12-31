@@ -95,6 +95,8 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		{"gpt-image-compatible", "openai", "79321", "19823"},
 		{"whisper-1", "openai", "79321", "12887"},
 		{"whisper-misconfigured", "openai", "78511", "12887"},
+		{"gpt-4o-transcribe", "openai", "71742", "12887"},
+		{"whisper-duration", "openai", "78242", "12887"},
 		{"qwen-audio-gen", "openai", "78511", "12887"},
 		{"seed-audio-1.0", "openai", "77403", "15884"},
 		{"doubao-seed-audio-1-5-261128", "openai", "77404", "15885"},
@@ -229,25 +231,27 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			t.Fatalf("expected one capture at the per-request rate, err=%v", err)
 		}
 	})
-	t.Run("no transcription against a character rate", func(t *testing.T) {
-		mu.Lock()
-		before := len(paths)
-		mu.Unlock()
-		w, _ := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
-			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-misconfigured"})
-		mu.Lock()
-		calls := len(paths) - before
-		mu.Unlock()
-		rejected := w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "pricing unavailable")
-		if !rejected || calls != 0 {
-			t.Fatalf("expected rejection before upstream, status=%d upstream calls=%d", w.Code, calls)
-		}
-		var holds int64
-		err := rig.peer.Model(&ledger.Hold{}).Where("ref_id = ?", "whisper-misconfigured").Count(&holds).Error
-		if err != nil || holds != 0 {
-			t.Fatalf("unexpected hold for unpriced audio, holds=%d err=%v", holds, err)
-		}
-	})
+	for _, model := range []string{"whisper-misconfigured", "gpt-4o-transcribe", "whisper-duration"} {
+		t.Run("reject incompatible transcription rate/"+model, func(t *testing.T) {
+			mu.Lock()
+			before := len(paths)
+			mu.Unlock()
+			w, _ := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
+				"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": model})
+			mu.Lock()
+			calls := len(paths) - before
+			mu.Unlock()
+			rejected := w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "pricing unavailable")
+			if !rejected || calls != 0 {
+				t.Fatalf("expected rejection before upstream, status=%d upstream calls=%d", w.Code, calls)
+			}
+			var holds int64
+			err := rig.peer.Model(&ledger.Hold{}).Where("ref_id = ?", model).Count(&holds).Error
+			if err != nil || holds != 0 {
+				t.Fatalf("unexpected hold for unpriced audio, holds=%d err=%v", holds, err)
+			}
+		})
+	}
 	// All three paths can return a task ID even if the submit fails later.
 	// Check the result specific to each mode through the shared task API.
 	for _, tc := range []struct{ mode, model, path, result string }{

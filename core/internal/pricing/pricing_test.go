@@ -14,6 +14,27 @@ import (
 
 func dec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
 func ptrI64(v int64) *int64        { return &v }
+
+func TestTranscriptionSettlementRules(t *testing.T) {
+	for _, tc := range []struct {
+		kind, rule, price string
+		want              bool
+	}{
+		{BillingTypeRequests, "standard", "0.1", true},
+		{BillingTypeRequests, "fixed", "0.08", true},
+		{BillingTypeRequests, "fixed", "0", false},
+		{BillingTypeRequests, "standard", "-0.1", false},
+		{BillingTypeRequests, "characters", "1", false},
+		{BillingTypeRequests, "per_image", "1", false},
+		{BillingTypeTokens, "standard", "1", false},
+		{BillingTypeDuration, "standard", "1", false},
+	} {
+		rule := BillingRule{BillingType: tc.kind, BillingRule: tc.rule, FixedRate: dec(tc.price)}
+		if got := rule.SupportsTranscription(); got != tc.want {
+			t.Errorf("%s/%s at %s: supports transcription = %t, want %t", tc.kind, tc.rule, tc.price, got, tc.want)
+		}
+	}
+}
 func ptrDec(s string) *decimal.Decimal {
 	d := dec(s)
 	return &d

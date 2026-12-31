@@ -82,11 +82,35 @@ type upstreamMarketplaceResponse struct {
 	IconVersions map[string]string             `json:"icon_versions"`
 }
 
+// Upstream IDs are catalog join keys, never local provider IDs. Keep the
+// decimal spelling so negative IDs cannot alias a positive uint64.
+type upstreamVendorID string
+
+func (id *upstreamVendorID) UnmarshalJSON(data []byte) error {
+	raw := string(data)
+	switch raw {
+	case "null", "0", "-0":
+		*id = ""
+		return nil
+	}
+	var err error
+	if strings.HasPrefix(raw, "-") {
+		_, err = strconv.ParseInt(raw, 10, 64)
+	} else {
+		_, err = strconv.ParseUint(raw, 10, 64)
+	}
+	if err != nil {
+		return errors.New("invalid upstream vendor ID")
+	}
+	*id = upstreamVendorID(raw)
+	return nil
+}
+
 type upstreamMarketplaceProvider struct {
-	ID     uint64 `json:"id"`
-	Logo   string `json:"logo"`
-	Name   string `json:"name"`
-	NameEn string `json:"name_en"`
+	ID     upstreamVendorID `json:"id"`
+	Logo   string           `json:"logo"`
+	Name   string           `json:"name"`
+	NameEn string           `json:"name_en"`
 }
 
 type upstreamMarketplaceType struct {
@@ -116,7 +140,7 @@ type upstreamMarketplaceModel struct {
 	Name                  string                      `json:"name"`
 	ModelID               string                      `json:"model_id"`
 	OriginalID            string                      `json:"original_id"`
-	ProviderID            uint64                      `json:"provider_id"`
+	ProviderID            upstreamVendorID            `json:"provider_id"`
 	ProviderName          string                      `json:"provider_name"`
 	ProviderNameEn        string                      `json:"provider_name_en"`
 	ProviderLogo          string                      `json:"provider_logo"`
@@ -169,7 +193,7 @@ func isExcludedArtsProvider(name, nameEn string) bool {
 	return strings.Contains(n, "自研") || strings.Contains(n, "arts") || strings.Contains(ne, "arts")
 }
 
-func isExcludedArtsModel(m upstreamMarketplaceModel, excludedProvIDs map[uint64]bool) bool {
+func isExcludedArtsModel(m upstreamMarketplaceModel, excludedProvIDs map[upstreamVendorID]bool) bool {
 	if excludedProvIDs[m.ProviderID] || isExcludedArtsProvider(m.ProviderName, m.ProviderNameEn) {
 		return true
 	}
@@ -700,11 +724,9 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 		return nil, err
 	}
 
-	excludedProvIDs := make(map[uint64]bool)
-	promoProvIDs := make(map[uint64]bool)
-	upProvByID := make(map[uint64]upstreamMarketplaceProvider, len(payload.Providers))
+	excludedProvIDs := make(map[upstreamVendorID]bool)
+	promoProvIDs := make(map[upstreamVendorID]bool)
 	for _, p := range payload.Providers {
-		upProvByID[p.ID] = p
 		if excludeArts && isExcludedArtsProvider(p.Name, p.NameEn) {
 			excludedProvIDs[p.ID] = true
 		}
@@ -793,7 +815,7 @@ func (s *Server) SyncMarketplaceCatalog(ctx context.Context, opts SyncMarketplac
 	}
 
 	syncedBrandKeys := make(map[string]bool)
-	upProvMapped := make(map[uint64]v1compat.ClassificationItem)
+	upProvMapped := make(map[upstreamVendorID]v1compat.ClassificationItem)
 	for _, up := range payload.Providers {
 		if excludedProvIDs[up.ID] || promoProvIDs[up.ID] {
 			continue

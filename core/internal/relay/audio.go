@@ -392,12 +392,11 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
 			return &relayInputError{message: "unsupported audio response_format for this model"}
 		}
-		// Audio files have no input character count. Check each channel's
-		// effective price before priority selection, including retries.
+		// Check the effective rule before selecting a channel, including
+		// retries. Unbound legacy models use TranscriptionPerCall below.
 		_, rule := r.resolveBillingRuleForChannel(ch, model)
-		speechRate := rule != nil && rule.BillingRule == "characters" && rule.FixedRate.IsPositive()
-		if speechRate {
-			return &relayInputError{message: "pricing unavailable: transcription cannot use a speech character rate"}
+		if rule != nil && !rule.SupportsTranscription() {
+			return &relayInputError{message: "pricing unavailable: transcription requires a positive per-request rate"}
 		}
 		return nil
 	}
