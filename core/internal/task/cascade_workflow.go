@@ -48,9 +48,18 @@ func (t *Task) dispatchModel() string {
 }
 
 func (s *Service) matchesSnapshot(encoded string, ch *relay.Channel, credential string) bool {
+	_, ok := s.matchedSnapshot(encoded, ch, credential)
+	return ok
+}
+
+func (s *Service) matchedSnapshot(encoded string, ch *relay.Channel, credential string) (routeSnapshot, bool) {
 	raw, err := s.Keyring.Decrypt(encoded)
 	var snap routeSnapshot
-	return err == nil && json.Unmarshal([]byte(raw), &snap) == nil && snap.AdapterVersion == "media-v2" && snap.BaseHash == digest(ch.BaseURL) && snap.CredentialHash == digest(credential)
+	if err != nil || json.Unmarshal([]byte(raw), &snap) != nil || snap.AdapterVersion != "media-v2" ||
+		snap.BaseHash != digest(ch.BaseURL) || snap.CredentialHash != digest(credential) {
+		return routeSnapshot{}, false
+	}
+	return snap, true
 }
 
 // Resolve both routes before the first remote creation. A later policy edit

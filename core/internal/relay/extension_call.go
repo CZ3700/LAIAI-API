@@ -68,6 +68,10 @@ func (s *ExtensionStore) activeReference(ctx context.Context, orgID, keyID uint6
 	return &found, nil
 }
 
+const builtinTaskAvailable = `NOT EXISTS (
+	SELECT 1 FROM adapter_references WHERE org_id=$1 AND api_key_id=$2 AND ref_kind='task' AND ref_hash=$3
+)`
+
 // Native routing checks ownership even when there are no trusted publishers.
 func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
 	if s == nil || s.db == nil || s.db.Error != nil || s.db.DryRun || ctx.Err() != nil {
@@ -77,9 +81,7 @@ func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID ui
 		// A task reference is permanent. Test existence on the primary for
 		// every continuation, without materializing the adapter record.
 		var free bool
-		row := s.db.Statement.ConnPool.QueryRowContext(ctx, `SELECT NOT EXISTS (
-			SELECT 1 FROM adapter_references WHERE org_id=$1 AND api_key_id=$2 AND ref_kind='task' AND ref_hash=$3
-		)`, orgID, keyID, extensionReferenceHash(taskID))
+		row := s.db.Statement.ConnPool.QueryRowContext(ctx, "SELECT "+builtinTaskAvailable, orgID, keyID, extensionReferenceHash(taskID))
 		return row != nil && row.Scan(&free) == nil && free
 	}
 	prior, err := s.activeReference(ctx, orgID, keyID, "task", taskID)

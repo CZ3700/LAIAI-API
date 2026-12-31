@@ -263,11 +263,17 @@ func downloadLimited(c *gin.Context, err error) bool {
 // Validate after acquiring a permit. A rotation or pause may have completed
 // while the request was being constructed or waiting for a remote lease.
 func (s *Service) continuationSlot(ctx context.Context, t *Task, ch *relay.Channel, attempt int, credID uint64, model, enc string) (*dispatchSlot, error) {
+	return s.checkedContinuationSlot(ctx, t, ch, attempt, func(slot *dispatchSlot) error {
+		return slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, credID, model, enc)
+	})
+}
+
+func (s *Service) checkedContinuationSlot(ctx context.Context, t *Task, ch *relay.Channel, attempt int, validate func(*dispatchSlot) error) (*dispatchSlot, error) {
 	slot, err := s.acquireDispatch(ctx, ch, t, attempt, "poll")
 	if err != nil {
 		return nil, err
 	}
-	if slot.Err() != nil || slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, credID, model, enc) != nil {
+	if validate(slot) != nil || slot.Err() != nil {
 		slot.Close()
 		return nil, errPinnedCredential
 	}

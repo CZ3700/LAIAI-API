@@ -1,6 +1,6 @@
 # 创作中心上线前核对（2026-12-31）
 
-候选分支 `codex/relay-ui-supplier` 依赖 [#246](https://github.com/CZ3700/LAIAI-API/pull/246) 的 `f957599b` 和 [#244](https://github.com/CZ3700/LAIAI-API/pull/244)。最终目标为 `main`，基线 `9daf21e7`。按[候选 CI 记录](https://github.com/CZ3700/LAIAI-API/actions/workflows/ci.yml?query=branch%3Acodex%2Frelay-ui-supplier)核对实际提交号和运行步骤。以下记录区分现场配置、隔离回放和真实供应商调用。
+候选分支 `codex/relay-ui-supplier` 依赖 [#246](https://github.com/CZ3700/LAIAI-API/pull/246) 的 `88ce1f5a` 和 [#244](https://github.com/CZ3700/LAIAI-API/pull/244)。最终目标为 `main`，基线 `9daf21e7`。按[候选 CI 记录](https://github.com/CZ3700/LAIAI-API/actions/workflows/ci.yml?query=branch%3Acodex%2Frelay-ui-supplier)核对实际提交号和运行步骤。以下记录区分现场配置、隔离回放和真实供应商调用。
 
 ## 现场只读结论
 
@@ -34,6 +34,17 @@ LAIAI_LIVE_MUX_TEST=1 go test -tags=sonic -count=1 -timeout=2m -v ./core/interna
 ```
 
 Linux arm64 PostgreSQL 16.16 开启 fsync。隔离库执行 [升级与恢复用例](../../scripts/relay-conformance/upgrade/test-pg-volume.sh) 规模 1，通过 0011、0027、0028、0029 四种布局的只读检查、分段与直接升级、两轮备份恢复和六个反例。现场数据库未迁移。
+
+## 更新轮询依赖后的组合复验
+
+首版 `73f09cd5` 的[完整 CI](https://github.com/CZ3700/LAIAI-API/actions/runs/52882794666) 通过了 5 个作业，但同一轮询实现所在的[上游竞态作业](https://github.com/CZ3700/LAIAI-API/actions/runs/52881194071/job/163710179775)首次请求 P95 达到 2.014 秒。保留这次失败，改用 `88ce1f5a`。该版本合并原生任务的初次查询，在准入之后复核任务归属和凭据。没有修改 16 槽、无唤醒和 2 秒门槛。详见[第二轮调整](2026-12-31-poll.md#复测后的第二轮调整)。
+
+依赖版本在 Linux arm64 上将 PG 和测试进程限制在同两核，保留 fsync。原千任务用例普通和竞态交替各 8 轮，全部达标。两组最慢一轮 P95 分别为 0.388 秒、0.742 秒。合并后在 macOS arm64 的隔离库执行下列命令，147 个通过项（含子项），无跳过，千任务 P95 为 0.356 秒，最大 0.370 秒。核对新组合和 CI 时须以 [#247](https://github.com/CZ3700/LAIAI-API/pull/247) 当前提交为准。以上均为本地回环测试。
+
+```sh
+go test -race -tags=sonic,integration -count=1 -v ./core/internal/{task,pricing,relay,server} -run '^Test(M03|PollProgressIsolation|PollReferenceOwnership|PGVerifyStartup|DirectSlot|LegacyCredentialContinuation|Playground2026SchemeRelayPG|TranscriptionRuleSuggestion|Audio.*|NewAPI.*|ParseTieredBillingExpr|SyncMarketplace.*|MarketplaceGroupsAggregationAndZeroLeakage|DocsAPI.*|SeedAudio15MigrationProbeGatewayAndBackfill|.*Storage.*|.*Transcription.*)'
+go vet -tags=sonic,integration ./core/internal/{task,server,pricing,relay}
+```
 
 ## 放行条件
 
