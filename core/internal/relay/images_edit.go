@@ -124,7 +124,7 @@ func (r *Relay) imageMultipartHandler(c *gin.Context, suffix string) {
 	if !valid {
 		return
 	}
-	demand := modeDemand{model: model, mode: hoMode, image: hosted}
+	demand := modeDemand{model: model, mode: hoMode, image: hosted, imageInput: rawMap}
 	if isJSONEdit && suffix == "variations" {
 		format := imageOption(rawMap, "response_format")
 		if format == "" {

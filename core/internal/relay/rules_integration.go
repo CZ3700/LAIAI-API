@@ -467,9 +467,7 @@ func computeAudioRuleCostWithFeatures(
 		c := chars
 		feat.TextCharacters = &c
 	}
-	amt, detail := pricing.ComputeCost(rule, pricing.UsageTokens{}, disc, feat)
-	amt = applyPreDeductionFloor(binding, groupRatio, amt)
-	return amt, detail
+	return pricing.ComputeCost(rule, pricing.UsageTokens{}, disc, feat)
 }
 
 func adapterForTarget(targetType string, ch *Channel) adapter {

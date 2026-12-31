@@ -142,7 +142,7 @@ func (s *Server) pg2026ReadTaskContent(c *gin.Context, path string) ([]byte, str
 		fail(c, http.StatusRequestEntityTooLarge, "upstream asset exceeds persist limit")
 		return nil, "", false
 	}
-	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+	if inner.IsAborted() || w.Code != http.StatusOK || w.Body.Len() == 0 {
 		status := w.Code
 		if status < 400 {
 			status = http.StatusBadGateway

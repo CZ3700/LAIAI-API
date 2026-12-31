@@ -12,6 +12,7 @@ import { usePlayground2026 } from '../context/Playground2026Context';
 import { pgApi, type PGAsset, type PGConversation, type PGMessage } from '../services/pg2026Api';
 import { mediaError, wasCanceled, isRelayContentUrl } from '../services/mediaResults';
 import { schemeValues } from '../services/mediaPayload';
+import { ImageUnavailable, parts, prepareChat } from '../services/chatAttachments';
 import { useResource } from '../media/useResource';
 import { useIncoming } from '../media/useStudioModel';
 import AssetPickerModal from '../components/AssetPickerModal';
@@ -20,24 +21,7 @@ import { DynamicSchemeParams } from '../components/DynamicSchemeParams';
 import '../media/media.css';
 
 const base = '/playground-2026/chats';
-type Part = { type: string; url: string; name: string; asset_id?: number };
-function parts(message: PGMessage): Part[] {
-  try {
-    const items = JSON.parse(message.parts || '[]');
-    return Array.isArray(items) ? items.filter(p => p?.type === 'image' && p.url) : [];
-  } catch { return []; }
-}
 
-function asPrompt(message: PGMessage) {
-  const images = parts(message);
-  if (message.role !== 'user' || !images.length) return { role: message.role, content: message.content };
-  return {
-    role: 'user', content: [
-      ...(message.content ? [{ type: 'text', text: message.content }] : []),
-      ...images.map(p => ({ type: 'image_url', image_url: { url: p.url } })),
-    ]
-  };
-}
 
 type Draft = { content: string; reasoning_content: string; usage?: unknown };
 
@@ -208,6 +192,8 @@ export default function ChatsView() {
     setStage('sending');
     let chat = conversation;
     try {
+      const { images, prompts } = await prepareChat(messages, text, attachments, pgApi.resolveImages, signal);
+      signal.throwIfAborted();
       if (!chat) {
         chat = await pgApi.createConversation({
           title: Array.from(text).slice(0, 28).join('') || t('media.newChat'), model_mid: model.mid, skill_id: activeSkill?.id,
@@ -223,7 +209,7 @@ export default function ChatsView() {
       }
       const saved = await pgApi.appendMessage(chat.id, {
         role: 'user', content: text,
-        parts: attachments.map(a => ({ type: 'image', url: a.file_url, name: a.file_name, asset_id: a.id })),
+        parts: images,
       }, signal);
       signal.throwIfAborted();
       const next = [...messages, saved];
@@ -235,7 +221,7 @@ export default function ChatsView() {
         ...schemeValues(model, params),
         ...(thinking !== 'off' ? { reasoning_effort: thinking } : {}),
         model: model.model_id,
-        messages: [...(activeSkill?.body_md ? [{ role: 'system', content: activeSkill.body_md }] : []), ...next.map(asPrompt)],
+        messages: [...(activeSkill?.body_md ? [{ role: 'system', content: activeSkill.body_md }] : []), ...prompts],
       };
       const draft: Draft = { content: '', reasoning_content: '' };
       await pgApi.streamChat(payload, signal, delta => {
@@ -248,7 +234,8 @@ export default function ChatsView() {
       await saveAnswer(chat.id, draft, request);
     } catch (e) {
       if (controller.current === request) {
-        setError(wasCanceled(e) ? t('media.stopped') : mediaError(e, t('media.streamFailed'), errorMappings));
+        setError(wasCanceled(e) ? t('media.stopped') : e instanceof ImageUnavailable
+          ? t('media.imageUnavailable') : mediaError(e, t('media.streamFailed'), errorMappings));
         setStage('idle');
         controller.current = null;
       }

@@ -23,8 +23,8 @@ func keyPurgeDB(t *testing.T) *gorm.DB {
 	}
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = pool.Close() })
-	if err := db.Exec(`CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL,status INTEGER NOT NULL,used_amount TEXT NOT NULL);
-INSERT INTO api_keys VALUES(1,10,0,'2.12345678'),(2,10,1,'3.00000001'),(3,20,0,'4.00000002'),(4,10,9,'5.00000003');`).Error; err != nil {
+	if err := db.Exec(`CREATE TABLE api_keys(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL,status INTEGER NOT NULL,used_amount TEXT NOT NULL,only_playground_2026 INTEGER NOT NULL DEFAULT 0);
+INSERT INTO api_keys(id,org_id,status,used_amount) VALUES(1,10,0,'2.12345678'),(2,10,1,'3.00000001'),(3,20,0,'4.00000002'),(4,10,9,'5.00000003');`).Error; err != nil {
 		t.Fatal(err)
 	}
 	return db

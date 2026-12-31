@@ -138,29 +138,30 @@ func (s *Server) listKeys(c *gin.Context) {
 	out := make([]gin.H, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, gin.H{
-			"id":                  k.ID,
-			"prefix":              k.Prefix,
-			"kid":                 k.KID,
-			"name":                k.Name,
-			"scopes":              k.Scopes,
-			"status":              k.Status,
-			"expires_at":          k.ExpiresAt,
-			"quota_limit":         k.QuotaLimit,
-			"used_amount":         k.UsedAmount,
-			"daily_quota_limit":   decFloat(k.DailyQuotaLimit),
-			"daily_quota_used":    decFloat(k.DailyQuotaUsed),
-			"weekly_quota_limit":  decFloat(k.WeeklyQuotaLimit),
-			"weekly_quota_used":   decFloat(k.WeeklyQuotaUsed),
-			"monthly_quota_limit": decFloat(k.MonthlyQuotaLimit),
-			"monthly_quota_used":  decFloat(k.MonthlyQuotaUsed),
-			"model_limits":        k.ModelLimits,
-			"allow_ips":           k.AllowIPs,
-			"rps_limit":           k.RPSLimit,
-			"rpm_limit":           k.RPMLimit,
-			"tpm_limit":           k.TPMLimit,
-			"route_policy":        k.RoutePolicy,
-			"group_name":          k.GroupName,
-			"high_availability":   k.HighAvailability,
+			"id":                   k.ID,
+			"only_playground_2026": k.OnlyPlayground2026,
+			"prefix":               k.Prefix,
+			"kid":                  k.KID,
+			"name":                 k.Name,
+			"scopes":               k.Scopes,
+			"status":               k.Status,
+			"expires_at":           k.ExpiresAt,
+			"quota_limit":          k.QuotaLimit,
+			"used_amount":          k.UsedAmount,
+			"daily_quota_limit":    decFloat(k.DailyQuotaLimit),
+			"daily_quota_used":     decFloat(k.DailyQuotaUsed),
+			"weekly_quota_limit":   decFloat(k.WeeklyQuotaLimit),
+			"weekly_quota_used":    decFloat(k.WeeklyQuotaUsed),
+			"monthly_quota_limit":  decFloat(k.MonthlyQuotaLimit),
+			"monthly_quota_used":   decFloat(k.MonthlyQuotaUsed),
+			"model_limits":         k.ModelLimits,
+			"allow_ips":            k.AllowIPs,
+			"rps_limit":            k.RPSLimit,
+			"rpm_limit":            k.RPMLimit,
+			"tpm_limit":            k.TPMLimit,
+			"route_policy":         k.RoutePolicy,
+			"group_name":           k.GroupName,
+			"high_availability":    k.HighAvailability,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"keys": out})
@@ -218,6 +219,10 @@ func (s *Server) deleteKey(c *gin.Context) {
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, http.StatusNotFound, "key not found")
+		return
+	}
+	if errors.Is(err, identity.ErrKeyPurgeManaged) {
+		fail(c, http.StatusForbidden, "cannot delete a managed token")
 		return
 	}
 	if errors.Is(err, identity.ErrKeyPurgeActive) {

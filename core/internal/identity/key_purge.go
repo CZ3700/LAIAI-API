@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	ErrKeyPurgeManaged    = errors.New("identity: cannot delete a managed token")
 	ErrKeyPurgeActive     = errors.New("identity: revoke key before purge")
 	ErrKeyPurgeReferenced = errors.New("identity: key retained for billing history")
 )
@@ -32,14 +33,18 @@ func PurgeRevokedKeyTx(tx *gorm.DB, orgID, keyID uint64, guard KeyPurgeReference
 	}
 	q := tx.Session(&gorm.Session{NewDB: true, Context: tx.Statement.Context, Logger: logger.Discard})
 	var key struct {
-		ID, OrgID uint64
-		Status    int8
+		ID, OrgID          uint64
+		Status             int8
+		OnlyPlayground2026 int8 `gorm:"column:only_playground_2026"`
 	}
-	if err := q.Model(&APIKey{}).Select("id, org_id, status").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error; err != nil {
+	if err := q.Model(&APIKey{}).Select("id, org_id, status, only_playground_2026").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND org_id = ?", keyID, orgID).Take(&key).Error; err != nil {
 		return err
 	}
 	if key.ID != keyID || key.OrgID != orgID {
 		return ErrKeyInvalid
+	}
+	if key.OnlyPlayground2026 == 1 {
+		return ErrKeyPurgeManaged
 	}
 	if key.Status == StatusActive {
 		return ErrKeyPurgeActive

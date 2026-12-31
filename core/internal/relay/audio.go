@@ -101,8 +101,12 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	}
 
 	chars := int64(utf8.RuneCountInString(inputText))
+	initialFeatures := extractArkAudioPreHoldFeatures(reqMap)
 	events := strFromMap(reqMap, "stream_format") == "sse"
 	check := func(ch *Channel, upstream, target string) *relayInputError {
+		if !r.speechPriced(ch, req.Model, chars, &initialFeatures) {
+			return &relayInputError{message: "pricing unavailable: speech requires a positive character, request or duration rate"}
+		}
 		if target == "volcengine_tts" {
 			if problem := validateTTSOptions(reqMap); problem != nil {
 				return problem
@@ -131,7 +135,6 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	reqCat := inferInboundCategory(c.Request.URL.Path)
 	reqPath := c.Request.URL.Path
 
-	arkFeat := extractArkAudioPreHoldFeatures(reqMap)
 	groupRatio := r.prepareGroupRatio(c.Request.Context(), view, key, inv, req.Model)
 	timeMult := decimal.NewFromInt(1)
 	var price *ModelPrice
@@ -139,7 +142,8 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	if bRule != nil {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
-		cost, _ = computeAudioRuleCostWithFeatures(binding, bRule, chars, arkFeat, groupRatio, timeMult)
+		cost, _ = computeAudioRuleCostWithFeatures(binding, bRule, chars, initialFeatures, groupRatio, timeMult)
+		cost = applyPreDeductionFloor(binding, groupRatio, cost)
 	} else {
 		var perr error
 		price, perr = r.routePrice(c.Request.Context(), req.Model)
@@ -175,6 +179,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 	defer func() { attempt.stop() }()
 	preferMP3 := strings.HasSuffix(strings.TrimRight(strings.ToLower(reqPath), "/"), "/audio/speech")
 	isNativeArkInbound := strings.HasPrefix(reqPath, "/api/")
+	arkFeat := initialFeatures
 	build := func(ctx context.Context, ch *Channel, cred string) (*http.Request, error) {
 		fwd, routeErr := r.resolveForwardRuleForChannel(ctx, ch, req.Model, reqCat, reqPath)
 		if routeErr != nil {
@@ -182,6 +187,7 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 		}
 		attempt.stop()
 		attempt = speechAttempt{native: isNativeArkInbound, events: events}
+		arkFeat = initialFeatures
 		respFormat := speechOutputFormat(reqMap)
 		if fwd != nil {
 			inv.ForwardRuleEID = fwd.EID
@@ -214,6 +220,9 @@ func (r *Relay) HandleAudioSpeech(c *gin.Context) {
 			}
 			upBody = builtBody
 			respFormat = builtFmt
+			if !r.speechPriced(ch, req.Model, chars, &builtFeat) {
+				return nil, &relayInputError{message: "pricing unavailable for the selected audio reference mode"}
+			}
 			arkFeat = builtFeat
 			if builtChars != chars {
 				return nil, &relayInputError{message: "conflicting generation text"}
@@ -354,7 +363,41 @@ func (r *Relay) HandleAudioTranscription(c *gin.Context) { r.sttHandler(c, "tran
 // 与转写同款流程/计价（TranscriptionPerCall），仅上游端点后缀不同。
 func (r *Relay) HandleAudioTranslation(c *gin.Context) { r.sttHandler(c, "translations") }
 
-// sttHandler：STT 共用实现。multipart(file+model)，按次固定价（时长不可靠，按次最稳妥），响应透传。
+// Use the same immutable route view for eligibility, retries and billing.
+// A channel override wins over legacy pricing, including when incompatible.
+func (r *Relay) speechPriced(ch *Channel, model string, chars int64, feat *pricing.ExtractedFeatures) bool {
+	_, rule := r.resolveBillingRuleForChannel(ch, model)
+	if rule != nil {
+		if !rule.SupportsSpeech() {
+			return false
+		}
+		if feat == nil {
+			return true // Catalog only. The selected mode is checked at dispatch.
+		}
+		unit := decimal.NewFromInt(1)
+		cost, _ := computeAudioRuleCostWithFeatures(nil, rule, chars, *feat, unit, unit)
+		return cost.IsPositive()
+	}
+	if ch == nil || ch.routeView == nil {
+		return false
+	}
+	price := ch.routeView.catalog.prices[model]
+	return (feat == nil || chars > 0) && price != nil && price.TTSPer1KChars.IsPositive()
+}
+
+func (r *Relay) transcriptionPriced(ch *Channel, model string) bool {
+	_, rule := r.resolveBillingRuleForChannel(ch, model)
+	if rule != nil {
+		return rule.SupportsTranscription()
+	}
+	if ch == nil || ch.routeView == nil {
+		return false
+	}
+	price := ch.routeView.catalog.prices[model]
+	return price != nil && price.TranscriptionPerCall.IsPositive()
+}
+
+// sttHandler handles multipart transcription and translation at a per-call price.
 func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 	t0 := r.Now()
 	key, entry, ok := r.audioPreamble(c, t0)
@@ -392,10 +435,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		if !supportedTranscription(ch, key.OrgID, actual, suffix, format) {
 			return &relayInputError{message: "unsupported audio response_format for this model"}
 		}
-		// Check the effective rule before selecting a channel, including
-		// retries. Unbound legacy models use TranscriptionPerCall below.
-		_, rule := r.resolveBillingRuleForChannel(ch, model)
-		if rule != nil && !rule.SupportsTranscription() {
+		if !r.transcriptionPriced(ch, model) {
 			return &relayInputError{message: "pricing unavailable: transcription requires a positive per-request rate"}
 		}
 		return nil
@@ -421,6 +461,7 @@ func (r *Relay) sttHandler(c *gin.Context, suffix string) {
 		timeMult = pricing.ResolveTimeMultiplierAt(bRule, r.Now(), cstZone)
 		inv.BillingRulePID = bRule.PID
 		cost, _ = computeAudioRuleCost(binding, bRule, 0, groupRatio, timeMult)
+		cost = applyPreDeductionFloor(binding, groupRatio, cost)
 	} else {
 		var perr error
 		price, perr = r.routePrice(c.Request.Context(), model)
@@ -586,7 +627,7 @@ func (r *Relay) audioHold(c *gin.Context, key *identity.APIKey, model string, am
 	return hold, true
 }
 
-// audioSettle：确定性计价结算（cost 即 hold，正常无 overage）。
+// audioSettle 使用实际渠道的费用结算，释放预扣中超出实扣的部分。
 // 注意：per-key 额度统计不在此处——调用方用 P0-3 的 reserve(cost)+quotaSettled 记账，避免双计。
 func (r *Relay) audioSettle(c *gin.Context, key *identity.APIKey, model string, hold *ledger.Hold, cost decimal.Decimal, reason string) {
 	_ = c

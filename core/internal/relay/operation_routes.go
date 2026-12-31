@@ -9,6 +9,8 @@ import (
 	"github.com/laiai/laiai-next/core/internal/forward"
 	"github.com/laiai/laiai-next/core/internal/identity"
 	"github.com/laiai/laiai-next/core/internal/invocation"
+	"github.com/laiai/laiai-next/core/internal/pricing"
+	"github.com/shopspring/decimal"
 )
 
 // operationRoutes narrows the already-authorized set before even the pricing
@@ -60,12 +62,37 @@ func (s *routeSnapshot) operationRoutes(key *identity.APIKey, model string, acce
 	return &out, true
 }
 
+// The admission check must match the image meter. A precharge is never
+// evidence that an output can actually be billed on this channel.
+func (r *Relay) imagePriced(ch *Channel, model string, hosted *hostedImage, raw map[string]any) bool {
+	if ch == nil || ch.routeView == nil {
+		return false
+	}
+	_, rule := r.resolveBillingRuleForChannel(ch, model)
+	if rule == nil {
+		price := ch.routeView.catalog.prices[model]
+		return price != nil && price.ImageUSD.IsPositive()
+	}
+	if raw == nil {
+		return rule.HasImageRate()
+	}
+	if !AllowsDashScopeImagePrice(rule, nil) {
+		return false
+	}
+	// Check the unrounded rate. A low per-image price may round down
+	// individually but yield a billable amount for the entire batch.
+	features := extractImageFeaturesFromMap(hosted.pricingInput(raw, rule), 1)
+	cost, _ := pricing.ComputeCostRaw(rule, pricing.UsageTokens{}, decimal.NewFromInt(1), features)
+	return cost.IsPositive()
+}
+
 type modeDemand struct {
-	model     string
-	mode      RelayMode
-	embedding *embeddingRequest
-	operation *nativeOperation
-	image     *hostedImage
+	model      string
+	mode       RelayMode
+	embedding  *embeddingRequest
+	operation  *nativeOperation
+	image      *hostedImage
+	imageInput map[string]any
 	// Validate the resolved route before selecting rates, freezing funds
 	// or consuming a dispatch attempt. A lower priority route may qualify.
 	check func(ch *Channel, upstream, target string) *relayInputError
@@ -96,13 +123,23 @@ func (r *Relay) pinMode(c *gin.Context, key *identity.APIKey, finish func(string
 			configFailure = true
 			return false
 		}
-		if demand.image != nil {
-			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
-			return demand.image.accepts(ch, upstream, fwd) && AllowsDashScopeImagePrice(rule, s.catalog.prices[demand.model])
-		}
-		if path == DashScopeMultimodal && VendorFamily(ctx) == "alibaba" {
-			_, rule := r.resolveBillingRuleForChannel(ch, demand.model)
-			return AllowsDashScopeRoute(path, fwd) && AllowsDashScopeImagePrice(rule, s.catalog.prices[demand.model])
+		switch demand.mode {
+		case ModeImagesGenerations, ModeImagesEdits, ModeImagesVariations:
+			raw := demand.imageInput
+			native := path == DashScopeMultimodal && VendorFamily(ctx) == "alibaba"
+			if native {
+				raw = dashScopeSyncPricing(raw)
+			}
+			if !r.imagePriced(ch, demand.model, demand.image, raw) {
+				parameterError = "pricing unavailable: image requests require an image rate"
+				return false
+			}
+			if demand.image != nil {
+				return demand.image.accepts(ch, upstream, fwd)
+			}
+			if native {
+				return AllowsDashScopeRoute(path, fwd)
+			}
 		}
 		// A native image transform names the wire dialect, not a channel
 		// provider. The vendor filter above already constrained the latter.

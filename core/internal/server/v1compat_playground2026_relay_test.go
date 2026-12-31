@@ -3,6 +3,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/laiai/laiai-next/core/internal/ledger"
 	"github.com/laiai/laiai-next/core/internal/pricing"
 	"github.com/laiai/laiai-next/core/internal/server/v1compat"
+	"github.com/shopspring/decimal"
 )
 
 // Require the native request shape and signed controls of both presets.
@@ -91,7 +93,10 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		{"mediakit-img-enh", "openai", "78243", "13366"},
 		{"mediakit-img-bg", "openai", "78244", "12070"},
 		{"tts-1", "openai", "78511", "12887"},
+		{"tts-token-price", "openai", "71742", "12887"},
 		{"gpt-image-1", "openai", "79321", "18257"},
+		{"gpt-image-char-rate", "openai", "78511", "18257"},
+		{"gpt-image-tiered", "openai", "79321", "18257"},
 		{"gpt-image-compatible", "openai", "79321", "19823"},
 		{"whisper-1", "openai", "79321", "12887"},
 		{"whisper-misconfigured", "openai", "78511", "12887"},
@@ -108,6 +113,14 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		if err := rig.db.Where("pid = ?", tc.billing).First(&bill).Error; err != nil {
 			t.Fatal(err)
 		}
+		if tc.model == "gpt-image-tiered" {
+			bill.ID, bill.PID, bill.Name = 0, "99161", "quality only"
+			bill.FixedRate, bill.BillingRule = decimal.Zero, "image_size_pixel"
+			bill.PricingTiers = `[{"size":"1024x1024","quality_pricing":true,"rate_high":"0.4","rate_medium":"0"}]`
+			if err := rig.db.Create(&bill).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
 		var rule forward.ForwardRule
 		if err := rig.db.Where("eid = ?", tc.forwarding).First(&rule).Error; err != nil {
 			t.Fatal(err)
@@ -115,6 +128,9 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		row := pricing.ModelRuleBinding{
 			Model: tc.model, Mid: fmt.Sprintf("studio-%d", i), DisplayName: tc.model, UID: uint64(91000 + i),
 			BillingRuleID: bill.ID, ForwardRuleIDs: fmt.Sprintf("[%d]", rule.ID), IsListed: 1, IsActive: 1,
+		}
+		if tc.model == "whisper-1" || tc.model == "tts-token-price" || tc.model == "tts-1" || tc.model == "gpt-image-char-rate" {
+			row.PreDeduction = decimal.NewFromInt(1)
 		}
 		if err := rig.db.Save(&row).Error; err != nil {
 			t.Fatal(err)
@@ -156,7 +172,143 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			ON CONFLICT(channel_id, model) DO UPDATE SET billing_rule_id=excluded.billing_rule_id`,
 		speechChannel,
 	)
+	adminNode := mediaServer(t, rig.db, "admin")
+	checkCatalog := func(t *testing.T, enabled bool) {
+		t.Helper()
+		w, public := adminNode.do(t, http.MethodGet, "/api/v1/playground-2026/public-config", rig.token, nil)
+		rows, _ := public["models"].([]any)
+		ids := map[string]bool{}
+		for _, row := range rows {
+			ids[row.(map[string]any)["model_id"].(string)] = true
+		}
+		if w.Code != http.StatusOK || ids["whisper-1"] != enabled || ids["whisper-misconfigured"] ||
+			ids["gpt-4o-transcribe"] || ids["whisper-duration"] || ids["tts-token-price"] || ids["gpt-image-char-rate"] || !enabled && len(ids) != 0 {
+			t.Errorf("member catalog (enabled=%t) status=%d models=%v", enabled, w.Code, ids)
+		}
+	}
+	t.Run("read-only member catalog on separate admin", func(t *testing.T) {
+		checkCatalog(t, true)
+		var count int64
+		err := rig.db.Table("api_keys").Where("org_id=? AND only_playground_2026=1", rig.org).Count(&count).Error
+		if err != nil || count != 0 {
+			t.Fatalf("reading catalog issued %d credentials: %v", count, err)
+		}
+	})
 	gate := mediaServer(t, rig.peer, "gateway")
+	t.Run("catalog retry and primary reads", func(t *testing.T) {
+		const prefix = "/api/v1/playground-2026"
+		active := adminNode.srv.relay
+		adminNode.srv.relay = nil
+		w, cfg := adminNode.do(t, http.MethodGet, prefix+"/public-config", rig.token, nil)
+		adminNode.srv.relay = active
+		if w.Code != http.StatusOK || cfg["catalog_unavailable"] != true {
+			t.Fatalf("missing partial failure flag, status=%d", w.Code)
+		}
+		checkCatalog(t, true)
+
+		stale := rig.peer.Begin(&sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if stale.Error != nil {
+			t.Fatal(stale.Error)
+		}
+		defer stale.Rollback()
+		var listed int
+		if err := stale.Table("model_rule_bindings").Select("is_listed").Where("model=?", "whisper-1").Row().Scan(&listed); err != nil || listed != 1 {
+			t.Fatalf("snapshot: %d, %v", listed, err)
+		}
+		adminNode.srv.readDB = stale
+		defer func() { adminNode.srv.readDB = nil }()
+		mediaSQL(t, rig.db, "UPDATE model_rule_bindings SET is_listed=0 WHERE model='whisper-1'")
+		defer mediaSQL(t, rig.db, "UPDATE model_rule_bindings SET is_listed=1 WHERE model='whisper-1'")
+		w, cfg = adminNode.do(t, http.MethodGet, prefix+"/public-config", rig.token, nil)
+		if w.Code != http.StatusOK || cfg["catalog_unavailable"] != false || strings.Contains(w.Body.String(), `"model_id":"whisper-1"`) {
+			t.Errorf("unlisted model still visible or retry failed: %d", w.Code)
+		}
+		w, conv := adminNode.do(t, http.MethodPost, prefix+"/conversations", rig.token, map[string]string{"title": "test"})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("new conversation: %d", w.Code)
+		}
+		path := prefix + "/conversations/" + conv["id"].(string)
+		w, _ = adminNode.do(t, http.MethodPost, path+"/messages", rig.token, map[string]string{"role": "user", "content": "hello"})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("new message: %d", w.Code)
+		}
+		w, res := adminNode.do(t, http.MethodGet, path, rig.token, nil)
+		msgs, _ := res["messages"].([]any)
+		if w.Code != http.StatusOK || len(msgs) != 1 {
+			t.Errorf("stale chat, status=%d messages=%d", w.Code, len(msgs))
+		}
+	})
+	t.Run("non-default image tier", func(t *testing.T) {
+		w, _ := adminNode.do(t, http.MethodGet, "/api/v1/playground-2026/public-config", rig.token, nil)
+		if !strings.Contains(w.Body.String(), `"model_id":"gpt-image-tiered"`) {
+			t.Error("missing high-only image model from catalog")
+		}
+		for _, tc := range []struct {
+			name string
+			code int
+		}{{"medium", 400}, {"high", 200}} {
+			t.Run(tc.name, func(t *testing.T) {
+				w, _ := gate.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/images/generations", rig.token, map[string]string{
+					"model": "gpt-image-tiered", "prompt": "test", "size": "1024x1024", "quality": tc.name,
+				})
+				if w.Code != tc.code {
+					t.Errorf("status=%d want=%d", w.Code, tc.code)
+				}
+			})
+		}
+		var exact bool
+		if err := rig.db.Raw("SELECT count(*)=1 AND bool_and(captured_amount=0.4) FROM ledger_holds WHERE ref_id='gpt-image-tiered'").Scan(&exact).Error; err != nil || !exact {
+			t.Errorf("expected a single high tier charge: %v", err)
+		}
+	})
+	t.Run("no character pricing for images", func(t *testing.T) {
+		mu.Lock()
+		before := len(paths)
+		mu.Unlock()
+		w, _ := gate.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/images/generations", rig.token, map[string]string{"model": "gpt-image-char-rate", "prompt": "test"})
+		mu.Lock()
+		calls := len(paths) - before
+		mu.Unlock()
+		var holds int64
+		err := rig.db.Table("ledger_holds").Where("ref_id='gpt-image-char-rate'").Count(&holds).Error
+		if w.Code != http.StatusBadRequest || calls != 0 || err != nil || holds != 0 {
+			t.Errorf("status=%d dispatches=%d holds=%d err=%v", w.Code, calls, holds, err)
+		}
+	})
+	t.Run("organization media gates", func(t *testing.T) {
+		const config = "/api/v1/playground-2026/public-config"
+		check := func(enabled bool) {
+			t.Helper()
+			w, res := adminNode.do(t, http.MethodGet, config, rig.token, nil)
+			if w.Code != 200 {
+				t.Fatalf("config: %d", w.Code)
+			}
+			seen := map[string]bool{}
+			for _, item := range res["models"].([]any) {
+				m := item.(map[string]any)
+				seen[m["model_id"].(string)] = true
+			}
+			if seen["gpt-image-1"] != enabled || seen["vve-sd"] != enabled || !seen["whisper-1"] {
+				t.Errorf("media enabled=%v got models %v", enabled, seen)
+			}
+		}
+		mediaSQL(t, rig.db, "UPDATE organizations SET feature_images=false,feature_video=false WHERE id=?", rig.org)
+		check(false)
+		w, _ := gate.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/images/generations", rig.token, map[string]string{"model": "gpt-image-1", "prompt": "test"})
+		if w.Code != http.StatusForbidden {
+			t.Errorf("disabled image status=%d", w.Code)
+		}
+		mediaSQL(t, rig.db, "UPDATE organizations SET feature_images=true,feature_video=true WHERE id=?", rig.org)
+		check(true)
+	})
+	t.Run("no token pricing for speech", func(t *testing.T) {
+		w, _ := gate.do(t, http.MethodPost, pg2026RelayPrefix+"/v1/audio/speech", rig.token, map[string]string{"model": "tts-token-price", "input": "hello"})
+		var holds int64
+		err := rig.db.Table("ledger_holds").Where("ref_id='tts-token-price'").Count(&holds).Error
+		if w.Code != http.StatusBadRequest || err != nil || holds != 0 {
+			t.Errorf("status=%d holds=%d err=%v", w.Code, holds, err)
+		}
+	})
 	if err := gate.srv.warmCaches(t.Context(), func() {}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +329,16 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			}
 			switch tc.name {
 			case "speech", "audio":
+				if tc.name == "speech" {
+					var exact bool
+					err := rig.peer.Raw(`SELECT count(*)=1 AND count(j.id)=1 AND bool_and(h.status=? AND h.amount=1
+						AND h.captured_amount=0.0014 AND j.delta=-0.0014)
+						FROM ledger_holds h LEFT JOIN ledger_journal j ON j.hold_id=h.id AND j.kind=?
+						WHERE h.ref_type='usage' AND h.ref_id='tts-1'`, ledger.HoldCaptured, ledger.KindCapture).Scan(&exact).Error
+					if err != nil || !exact {
+						t.Fatalf("expected character charge, err=%v", err)
+					}
+				}
 				if !strings.HasPrefix(w.Header().Get("Content-Type"), "audio/") || w.Body.Len() == 0 {
 					t.Fatal("missing audio content")
 				}
@@ -216,6 +378,9 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 		})
 	}
 	t.Run("transcription", func(t *testing.T) {
+		gate.srv.FlushKeyUsage(t.Context())
+		mediaSQL(t, rig.db, "UPDATE api_keys SET quota_limit=1000,used_amount=0 WHERE only_playground_2026=1 AND org_id=?", rig.org)
+		gate = mediaServer(t, rig.peer, "gateway")
 		w, out := postMultipart(t, gate, pg2026RelayPrefix+"/v1/audio/transcriptions", rig.token,
 			"file", "clip.mp3", "audio/mpeg", fixtureMP3(), map[string]string{"model": "whisper-1"})
 		transcribed := w.Code == http.StatusOK && out["text"] == "smoke transcription ok"
@@ -223,12 +388,16 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			t.Fatalf("transcription status=%d calls to mispriced channel=%d", w.Code, invalidCalls.Load())
 		}
 		var exact bool
-		err := rig.peer.Raw(`SELECT count(*)=1 AND count(j.id)=1 AND bool_and(h.status=? AND h.amount=0.1
-			AND h.captured_amount=h.amount AND j.delta=-h.amount)
+		err := rig.peer.Raw(`SELECT count(*)=1 AND count(j.id)=1 AND bool_and(h.status=? AND h.amount=1
+			AND h.captured_amount=0.1 AND j.delta=-0.1)
 			FROM ledger_holds h LEFT JOIN ledger_journal j ON j.hold_id=h.id AND j.kind=?
 			WHERE h.ref_type='usage' AND h.ref_id='whisper-1'`, ledger.HoldCaptured, ledger.KindCapture).Scan(&exact).Error
 		if err != nil || !exact {
 			t.Fatalf("expected one capture at the per-request rate, err=%v", err)
+		}
+		var settled bool
+		if err := rig.peer.Raw("SELECT used_amount=0.1 FROM api_keys WHERE only_playground_2026=1 AND org_id=?", rig.org).Scan(&settled).Error; err != nil || !settled {
+			t.Fatalf("expected key usage to match final charge, err=%v", err)
 		}
 	})
 	for _, model := range []string{"whisper-misconfigured", "gpt-4o-transcribe", "whisper-duration"} {
@@ -275,6 +444,17 @@ func TestPlayground2026SchemeRelayPG(t *testing.T) {
 			}
 		})
 	}
+	t.Run("member model and route limits", func(t *testing.T) {
+		const update = "UPDATE api_keys SET model_limits=?, group_name=? WHERE only_playground_2026=1 AND org_id=?"
+		mediaSQL(t, rig.db, update, "unavailable-model", "", rig.org)
+		checkCatalog(t, false)
+		mediaSQL(t, rig.db, update, "", "unavailable-group", rig.org)
+		checkCatalog(t, false)
+		mediaSQL(t, rig.db, update, "", "", rig.org)
+		checkCatalog(t, true)
+	})
+	mediaSQL(t, rig.db, "UPDATE api_keys SET status=0 WHERE only_playground_2026=1 AND org_id=?", rig.org)
+	checkCatalog(t, false)
 }
 
 func TestPlayground2026RelayMultiInstancePG(t *testing.T) {
@@ -373,9 +553,18 @@ func TestPlayground2026RelayTaskContentPG(t *testing.T) {
 	other, _ := seedUserSession(t, f, "other@example.test")
 	mediaSQL(t, rig.db, `INSERT INTO ext_settings (name, value) VALUES ('advanced_custom_allow_private', 'true')
 		ON CONFLICT (name) DO UPDATE SET value = excluded.value`)
-	var interrupted atomic.Bool
+	var interrupted, chunked atomic.Bool
 	media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
+		if chunked.Load() {
+			_, _ = io.WriteString(w, "sample-")
+			w.(http.Flusher).Flush()
+			if interrupted.Load() {
+				panic(http.ErrAbortHandler)
+			}
+			_, _ = io.WriteString(w, "video")
+			return
+		}
 		if interrupted.Load() {
 			w.Header().Set("Content-Length", "120")
 			_, _ = io.WriteString(w, "sample-video")
@@ -466,11 +655,14 @@ func TestPlayground2026RelayTaskContentPG(t *testing.T) {
 		source := fmt.Sprintf("/v1/tasks/%s/artifacts/1/content", taskID)
 		persist := map[string]any{"asset_id": asset["id"], "source_url": source, "media_type": "video"}
 		interrupted.Store(true)
-		w, _ = f.do(t, http.MethodPost, assets+"/persist", owner, persist)
-		interrupted.Store(false)
-		if w.Code != http.StatusBadGateway || uploads.Load() != 0 {
-			t.Fatalf("incomplete transfer: status=%d storage writes=%d", w.Code, uploads.Load())
+		for _, stream := range []bool{false, true} {
+			chunked.Store(stream)
+			w, _ = f.do(t, http.MethodPost, assets+"/persist", owner, persist)
+			if w.Code != http.StatusBadGateway || uploads.Load() != 0 {
+				t.Fatalf("incomplete transfer (chunked=%t): status=%d storage writes=%d", stream, w.Code, uploads.Load())
+			}
 		}
+		interrupted.Store(false)
 		for range 2 {
 			w, stored := f.do(t, http.MethodPost, assets+"/persist", owner, persist)
 			if w.Code != http.StatusOK || stored["persisted"] != true || stored["file_size"] != float64(12) {

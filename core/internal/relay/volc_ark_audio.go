@@ -159,7 +159,7 @@ func extractArkAudioPreHoldFeatures(rawMap map[string]any) pricing.ExtractedFeat
 		}
 		if arr, ok := rawMap["video_urls"].([]any); ok && len(arr) > 0 {
 			feat.HasVideo = true
-		} else if strFromMap(rawMap, "video_url") != "" {
+		} else if extractURLStringFromItem(rawMap["video_url"]) != "" {
 			feat.HasVideo = true
 		}
 		if arr, ok := rawMap["audio_urls"].([]any); ok && len(arr) > 0 {

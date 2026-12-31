@@ -1,6 +1,6 @@
 import { pgApi, type PGAsset } from './pg2026Api';
-import { submitVideoTask, type PendingVideo } from './taskSettlement';
-import { inlineImageBlob, isRelayContentUrl } from './mediaResults';
+import { persistOutput, submitVideoTask, type PendingVideo } from './taskSettlement';
+import { inlineImageBlob } from './mediaResults';
 
 type RecordInput = Parameters<typeof pgApi.createAssetRecord>[0];
 
@@ -26,12 +26,8 @@ export async function storeRemoteMedia(
   url: string, metadata: RecordInput & { media_type: PGAsset['media_type'] }, storage: boolean, signal: AbortSignal,
 ) {
   const asset = await pgApi.createAssetRecord({ ...metadata, source_type: 'work', file_url: url, status: 'done' }, signal);
-  if (storage && (/^https?:\/\//i.test(url) || isRelayContentUrl(url))) {
-    const stored = await pgApi.persistAsset({ asset_id: asset.id, source_url: url, media_type: metadata.media_type }, signal);
-    if (!stored.persisted) return null;
-    return { ...asset, file_url: stored.file_url || url, file_size: stored.file_size || asset.file_size };
-  }
-  return asset;
+  if (!storage) return asset;
+  return (await persistOutput(pgApi, asset, url, signal)).asset ?? asset;
 }
 
 export async function submitVideo(

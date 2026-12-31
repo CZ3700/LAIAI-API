@@ -29,6 +29,9 @@ import (
 // gate. A standalone admin process only owns the studio catalog and records.
 func (s *Server) registerPG2026Gateway(r *gin.Engine) {
 	studio := r.Group("/api/v1/playground-2026", s.authRequired(), s.requireActiveUser(), s.requireActiveMembership())
+	if guard := inflightByClass(s.relay, playgroundIngressClass); guard != nil {
+		studio.Use(guard)
+	}
 	studio.POST("/assets/persist", bodyLimit(controlPlaneBodyLimit), s.v1PG2026PersistAsset)
 	studio.POST("/prompt-optimize", bodyLimit(controlPlaneBodyLimit), s.v1PG2026PromptOptimize)
 
@@ -159,6 +162,7 @@ func (s *Server) registerV1CompatRoutes(r *gin.Engine) {
 				pg.DELETE("/model-configs/:mid", s.v1PG2026DeleteModelConfig)
 				pg.GET("/storage-stats", s.v1PG2026StorageStats)
 				pg.GET("/assets", s.v1PG2026ListAssets)
+				pg.POST("/assets/resolve-images", s.v1PG2026ResolveImages)
 				pg.POST("/assets/records", s.v1PG2026CreateAssetRecord)
 				pg.PATCH("/assets/records/:id", s.v1PG2026PatchAssetRecord)
 				pg.POST("/assets/presign", s.v1PG2026PresignUpload)
@@ -983,6 +987,7 @@ func (s *Server) formatV1Token(k identity.APIKey, availableBalance decimal.Decim
 		"org_id":                     k.OrgID,
 		"name":                       k.Name,
 		"kid":                        kid,
+		"only_playground_2026":       k.OnlyPlayground2026,
 		"token_key":                  k.Prefix + "••••••••••••••••",
 		"key_prefix":                 k.Prefix,
 		"masked_key":                 k.Prefix + "••••••••••••••••",
@@ -1324,6 +1329,10 @@ func (s *Server) v1UpdateToken(c *gin.Context) {
 			updates["high_availability"] = int8(1)
 		}
 	}
+	if k.OnlyPlayground2026 == 1 && (len(updates) != 1 || req.IsActive == nil || (*req.IsActive != 0 && *req.IsActive != 1)) {
+		fail(c, http.StatusForbidden, "managed token only supports enabling or disabling")
+		return
+	}
 	if len(updates) > 0 {
 		updates["updated_at"] = s.now().UTC()
 		if err := s.db.WithContext(ctx).Model(&identity.APIKey{}).Where("id = ? AND org_id = ?", id, claims.OrgID).Updates(updates).Error; err != nil {
@@ -1345,6 +1354,15 @@ func (s *Server) v1ResetTokenUsage(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	s.FlushKeyUsage(ctx)
+	var k identity.APIKey
+	if err := s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error; err != nil {
+		fail(c, http.StatusNotFound, "token not found")
+		return
+	}
+	if k.OnlyPlayground2026 == 1 {
+		fail(c, http.StatusForbidden, "cannot reset a managed token")
+		return
+	}
 	now := s.now().UTC()
 	res := s.db.WithContext(ctx).Model(&identity.APIKey{}).
 		Where("id = ? AND org_id = ?", id, claims.OrgID).
@@ -1365,7 +1383,6 @@ func (s *Server) v1ResetTokenUsage(c *gin.Context) {
 	}
 	s.invalidateCache(relay.KindAPIKey, "")
 	s.writeAudit(c, "v1_token_reset_usage", strconv.FormatUint(id, 10), "reset token usage counters")
-	var k identity.APIKey
 	if err := s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error; err != nil {
 		c.JSON(http.StatusOK, gin.H{"message": "已清零令牌已用额度", "used_quota": 0.0})
 		return
@@ -1388,6 +1405,10 @@ func (s *Server) v1DeleteToken(c *gin.Context) {
 	var k identity.APIKey
 	if err := s.db.WithContext(ctx).Where("id = ? AND org_id = ?", id, claims.OrgID).First(&k).Error; err != nil {
 		fail(c, http.StatusNotFound, "token not found")
+		return
+	}
+	if k.OnlyPlayground2026 == 1 {
+		fail(c, http.StatusForbidden, "cannot delete a managed token")
 		return
 	}
 	if k.Status != 0 {

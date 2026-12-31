@@ -94,7 +94,7 @@ function ShellInner() {
   const location = useLocation();
   const { themeMode } = useThemeStore();
   const {
-    albums, models, navModules, openTool, loadingConfig, configError, reloadConfig,
+    albums, models, navModules, openTool, loadingConfig, configError, catalogUnavailable, reloadConfig,
     prefs, updatePrefs, albumsState, prefsState, skillsState, storageState, pendingState, linkingVideo,
   } = usePlayground2026();
   const [foldersOpen, setFoldersOpen] = useState(false);
@@ -161,6 +161,7 @@ function ShellInner() {
     return true;
   };
   const failures = [
+    [catalogUnavailable ? 'error' : 'ready', t('shell.models')],
     [prefsState, t('shell.prefs')], [albumsState, t('shell.folders')], [skillsState, t('shell.skills')],
     [storageState, t('shell.storage')], [pendingState, t('shell.pending')],
   ].filter(([state]) => state === 'error').map(([, label]) => label);

@@ -84,10 +84,9 @@ func (r *Relay) AcquireDispatch(ctx context.Context, ch *Channel, requestID stri
 
 // Unauthenticated requests cannot acquire a place in an organization's queue.
 // A queued key is rechecked by the handler before it can issue any request.
-func (r *Relay) EnterRequest(c *gin.Context, class string) (func(), bool) {
+func (r *Relay) EnterRequest(c *gin.Context, class string, org uint64) (func(), bool) {
 	ctx := c.Request.Context()
-	var org uint64
-	if r.capacity.Policy.QueueMS > 0 {
+	if org == 0 && r.capacity.Policy.QueueMS > 0 {
 		raw := ExtractAPIKey(c)
 		if class == "ws" && raw == "" {
 			raw = realtimeAuthKey(c)

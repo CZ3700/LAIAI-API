@@ -302,6 +302,41 @@ func (s *ObjectStore) ResolveReadableURL(objectKey, fallbackURL string, expires 
 	return signed
 }
 
+var ErrObjectNotFound = errors.New("object not found")
+
+// FileSize verifies a direct upload at the storage origin, without reading
+// the body or relying on a possibly cached public URL.
+func (s *ObjectStore) FileSize(ctx context.Context, objectKey string) (int64, error) {
+	key := strings.TrimLeft(objectKey, "/")
+	if key == "" {
+		return 0, errors.New("missing object key")
+	}
+	var resp *http.Response
+	var err error
+	const timeout = 15 * time.Second
+	switch {
+	case s.kind == KindCOS && s.cosCfg != nil:
+		scheme, host := s.cosCfg.requestSchemeHost()
+		resp, err = cosSignedRequest(ctx, s.httpClient(), s.cosCfg, http.MethodHead, scheme, host, cosObjectPath(key), nil, nil, nil, timeout)
+	case s.tosCfg != nil:
+		scheme, host, path := s.tosCfg.requestHostPath(key)
+		resp, err = tosSignedRequest(ctx, s.httpClient(), s.tosCfg, http.MethodHead, scheme, host, path, nil, nil, nil, timeout)
+	default:
+		return 0, errors.New("object store not initialized")
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, ErrObjectNotFound
+	}
+	if resp.StatusCode != http.StatusOK || resp.ContentLength < 0 || resp.Header.Get("Content-Length") == "" {
+		return 0, fmt.Errorf("object size unavailable (status %d)", resp.StatusCode)
+	}
+	return resp.ContentLength, nil
+}
+
 // DeleteFile deletes objectKey; HTTP 404 is treated as success.
 func (s *ObjectStore) DeleteFile(ctx context.Context, objectKey string) error {
 	if s.kind == KindCOS && s.cosCfg != nil {

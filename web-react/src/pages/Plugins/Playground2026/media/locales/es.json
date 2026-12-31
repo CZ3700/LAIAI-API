@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "No se pudo cargar una imagen o ha caducado. Inténtalo de nuevo o añádela a un chat nuevo.",
+  "temporaryLink": "Enlace temporal. Descarga el archivo pronto.",
+  "storageQuota": "No hay espacio. Descarga el archivo, libera espacio y vuelve a intentarlo.",
+  "temporaryNoStorage": "El almacenamiento está desactivado. Descarga el archivo antes de que caduque el enlace.",
   "actionFailed": "La acción falló. Inténtalo de nuevo.",
   "add": "Añadir",
   "attach": "Adjuntar imágenes",

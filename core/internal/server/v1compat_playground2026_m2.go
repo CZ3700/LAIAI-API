@@ -378,21 +378,16 @@ func (s *Server) v1PG2026PromptOptimize(c *gin.Context) {
 	}
 	// Use the relay's priced route view for both selection and dispatch. A
 	// listed text model may have no active channel in this member's group.
-	ctx, err := s.relay.PinRoute(c.Request.Context())
+	ctx, err := s.relay.PinStudioRoute(c.Request.Context())
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "model catalog unavailable")
 		return
 	}
-	available, err := s.relay.PricedModelsForKey(ctx, key)
+	models, err := s.pg2026MemberModels(ctx, key, catalog, cfg.Enabled)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "model catalog unavailable")
 		return
 	}
-	models := s.pg2026VisibleModels(catalog, cfg.Enabled)
-	models = slices.DeleteFunc(models, func(model playground.PlaygroundModelView) bool {
-		_, ok := available[model.ModelID]
-		return !ok
-	})
 	target := cmp.Or(strings.TrimSpace(req.ModelID), strings.TrimSpace(cfg.ModelID))
 	targetModel := pg2026PromptModel(models, target)
 	if targetModel == "" {

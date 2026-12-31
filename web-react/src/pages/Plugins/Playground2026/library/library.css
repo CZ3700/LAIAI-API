@@ -131,6 +131,15 @@
   border-radius: 5px;
 }
 .pg26-lib-status[data-status=error] { color: var(--pg-danger); }
+.pg26-lib-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 13px;
+  color: var(--pg-accent);
+}
+.pg26-lib-copy > span { flex: 1 1 220px; overflow-wrap: anywhere; }
 .pg26-lib-thumb, .pg26-lib-cover, .pg26-lib-stage {
   display: flex;
   align-items: center;

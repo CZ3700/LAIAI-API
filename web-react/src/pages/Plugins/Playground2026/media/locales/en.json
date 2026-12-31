@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "An image has expired or could not be loaded. Try again or add it to a new chat.",
+  "temporaryLink": "Temporary link. Download your file soon.",
+  "storageQuota": "Storage is full. Download the file, then free up space and try again.",
+  "temporaryNoStorage": "Storage is off. Download this file before the link expires.",
   "actionFailed": "Couldn’t complete the action. Try again.",
   "add": "Add",
   "attach": "Attach images",

@@ -1,4 +1,8 @@
 {
+  "imageUnavailable": "部分图片已失效或无法读取。请重试，或在新对话中重新添加图片。",
+  "temporaryLink": "临时链接，请及时下载。",
+  "storageQuota": "存储空间不足，请先下载，再清理空间后重试。",
+  "temporaryNoStorage": "未开启存储，请及时下载此作品。",
   "actionFailed": "操作失败，请重试",
   "add": "添加",
   "attach": "添加图片",
