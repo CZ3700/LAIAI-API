@@ -50,6 +50,11 @@ func TestPGVerifyStartupDoesNotMigrate(t *testing.T) {
 		{name: "missing-poll-function",
 			damage:  "ALTER FUNCTION laiai_poll_progress RENAME TO held_poll",
 			restore: "ALTER FUNCTION held_poll RENAME TO laiai_poll_progress"},
+		{name: "poll-without-observation-time",
+			damage: `ALTER FUNCTION laiai_poll_progress RENAME TO held_poll;
+				CREATE FUNCTION laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz)
+				RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$`,
+			restore: "DROP FUNCTION laiai_poll_progress; ALTER FUNCTION held_poll RENAME TO laiai_poll_progress"},
 		{"old-name", "CREATE VIEW invocations AS SELECT id FROM logs", "DROP VIEW invocations"},
 		{"partial-index", "DROP INDEX uidx_usage_daily_stats_dims; CREATE UNIQUE INDEX uidx_usage_daily_stats_dims ON usage_daily_stats (stat_date, org_id, user_id, model,api_key_id,channel_id,action_type) WHERE org_id>0", "DROP INDEX uidx_usage_daily_stats_dims; CREATE UNIQUE INDEX uidx_usage_daily_stats_dims ON usage_daily_stats (stat_date, org_id, user_id, model,api_key_id,channel_id,action_type)"},
 	} {

@@ -1,10 +1,27 @@
 import json
+import os
 import unittest
+from unittest import mock
 
 import idle
 
 
 class PollingAfterIdle(unittest.TestCase):
+    def test_only_the_disposable_workflow_service_can_replace_initdb(self):
+        dsn = "postgres://laiai@127.0.0.1:5432/laiai_ci?sslmode=disable"
+        settings = dict(GITHUB_ACTIONS="true", PG_SERVICE="a" * 64, LAIAI_PG_TEST_DSN=dsn)
+        with mock.patch.object(idle, "run", return_value="postgres (PostgreSQL) 16.16") as run:
+            for bad in (dict(GITHUB_ACTIONS=""), dict(PG_SERVICE=""),
+                        dict(LAIAI_PG_TEST_DSN=dsn.replace("laiai_ci", "other")),
+                        dict(LAIAI_PG_TEST_DSN=dsn.replace("127.0.0.1", "example.invalid")),
+                        dict(LAIAI_PG_TEST_DSN=dsn + "&host=example.invalid")):
+                with mock.patch.dict(os.environ, {**settings, **bad}), self.assertRaises(ValueError):
+                    idle.ci_postgres()
+            run.assert_not_called()
+            with mock.patch.dict(os.environ, settings):
+                self.assertEqual(idle.ci_postgres(), (dsn, "postgres (PostgreSQL) 16.16"))
+            run.assert_called_once_with("docker", "exec", settings["PG_SERVICE"], "postgres", "--version")
+
     def setUp(self):
         self.example = dict(
             entry_ns=998000000, empty_ns=2000000, count=1000, advanced=1000,

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
 	"gorm.io/gorm"
@@ -106,6 +107,109 @@ func TestPollDueHint(t *testing.T) {
 	worker.BeginDrain()
 	if worker.PollBoundDue(t.Context()) != 0 || before != readRun(t, rig.db, id) || polls.Load() != calls {
 		t.Error("draining worker must ignore pending work")
+	}
+}
+
+// Model a backward step between a successful claim and its HTTP reply.
+// A peer observing the pre-step clock must not immediately poll the same task.
+// Change only the lease returned by the isolated database, never a host clock.
+func TestPollBackoffAcrossScans(t *testing.T) {
+	var submitted, polls atomic.Int32
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			fmt.Fprintf(w, `{"id":"backoff-%d"}`, submitted.Add(1))
+			return
+		}
+		polls.Add(1)
+		if !strings.HasSuffix(r.URL.Path, "backoff-1") {
+			w.Header().Set("Retry-After", "60")
+		}
+		if strings.HasSuffix(r.URL.Path, "backoff-2") {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		io.WriteString(w, `{"status":"running"}`)
+	}))
+	t.Cleanup(up.Close)
+	rig := newMediaRig(t, up.URL, 60)
+	ids := make([]string, 4)
+	for i := range ids {
+		ids[i] = submitVideoTask(t, rig.app, rig.key)
+	}
+	worker := rig.other.srv.taskService
+	worker.PollLease = 1500 * time.Millisecond
+	mediaSQL(t, rig.db, `UPDATE task_runs SET next_due=clock_timestamp()-interval '1 minute'`)
+	mediaSQL(t, rig.db, `UPDATE task_runs SET callback_enc='fixture' WHERE task_id=?`, ids[2])
+	mediaSQL(t, rig.db, `UPDATE task_runs SET bind_deadline=now()+interval '20 seconds',
+		deadline=now()+interval '30 seconds' WHERE task_id=?`, ids[3])
+	mediaSQL(t, rig.db, `CREATE TABLE claim_clock (task_id varchar PRIMARY KEY, acquired timestamptz NOT NULL, renewed timestamptz)`)
+	mediaSQL(t, rig.db, `CREATE FUNCTION before_clock_step() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.lease_epoch>OLD.lease_epoch THEN
+				NEW.lease_until := NEW.lease_until + interval '12 seconds';
+				INSERT INTO claim_clock VALUES (NEW.task_id,NEW.lease_until-interval '1500 milliseconds',NULL);
+			ELSIF NEW.lease_until IS NOT NULL THEN
+				UPDATE claim_clock SET renewed=NEW.lease_until WHERE task_id=NEW.task_id AND renewed IS NULL;
+			END IF;
+			RETURN NEW;
+		END $$`)
+	mediaSQL(t, rig.db, `CREATE TRIGGER claim_step BEFORE UPDATE OF lease_until ON task_runs
+		FOR EACH ROW EXECUTE FUNCTION before_clock_step()`)
+	done := make(chan int, 1)
+	go func() { done <- worker.PollBoundDue(t.Context()) }()
+	// Keep the second request in flight until a real renewal is committed.
+	var renewed, extended bool
+	for end := time.Now().Add(5 * time.Second); !renewed && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+		err := rig.db.Raw(`SELECT count(renewed)>0,coalesce(bool_and(renewed>acquired+interval '1500 milliseconds'),false)
+			FROM claim_clock WHERE task_id=?`, ids[1]).Row().Scan(&renewed, &extended)
+		if err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(release)
+	if !extended {
+		t.Error("clock step shortened the renewal")
+	}
+	if n := <-done; n != len(ids) || polls.Load() != int32(len(ids)) {
+		t.Fatalf("claims=%d polls=%d", n, polls.Load())
+	}
+	var rows []struct {
+		TaskID      string
+		RemainingMS int64
+		AtDeadline  bool
+	}
+	if err := rig.db.Raw(`SELECT r.task_id,
+		floor(1000*extract(epoch FROM r.next_due-c.acquired))::bigint remaining_ms,
+		r.next_due=r.deadline at_deadline
+		FROM task_runs r JOIN claim_clock c USING (task_id)
+		WHERE poll_count=1 AND lease_owner='' AND lease_until IS NULL`).Scan(&rows).Error; err != nil || len(rows) != len(ids) {
+		t.Fatalf("progress rows=%d error=%v", len(rows), err)
+	}
+	for _, row := range rows {
+		switch row.TaskID {
+		case ids[0]:
+			if row.RemainingMS < 1000 {
+				t.Errorf("next scan can re-poll too early: %dms", row.RemainingMS)
+			}
+		case ids[3]:
+			if !row.AtDeadline {
+				t.Error("delay exceeded deadline")
+			}
+		default:
+			required := int64(60000)
+			if row.TaskID == ids[1] {
+				required += 500
+			}
+			if row.RemainingMS < required || row.AtDeadline {
+				t.Errorf("Retry-After shortened: %dms", row.RemainingMS)
+			}
+		}
 	}
 }
 

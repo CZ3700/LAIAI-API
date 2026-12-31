@@ -23,8 +23,9 @@ import (
 const cascadeMediaBody = `{"model":"seedance-test","prompt":"blank frame","resolution":"1080p","ratio":"1:1","fps":24}`
 
 type mediaCascadeRig struct {
-	pause            atomic.Bool
-	entered, release chan struct{}
+	pause              atomic.Bool
+	declineEnhancement atomic.Bool
+	entered, release   chan struct{}
 	*mediaRig
 	origin                                  *httptest.Server
 	stage1, stage2, deliveries              atomic.Int64
@@ -53,6 +54,11 @@ func setupMediaCascade(t *testing.T, slots int) *mediaCascadeRig {
 			}
 			r.s2body.Store(string(raw))
 			n := r.stage2.Add(1)
+			if r.declineEnhancement.Swap(false) {
+				w.Header().Set("X-Task-Accepted", "false")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if r.lost.Swap(false) {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
@@ -186,6 +192,26 @@ func (r *mediaRig) forceOrder(t *testing.T, first, second string) {
 }
 
 func TestM08Cascade(t *testing.T) {
+	t.Run("declined enhancement retries on poll schedule", func(t *testing.T) {
+		r := setupMediaCascade(t, 1)
+		id := r.create(t)
+		worker := r.other.srv.taskService
+		worker.PollOnce(t.Context())
+		r.declineEnhancement.Store(true)
+		worker.PollOnce(t.Context())
+		var delay float64
+		err := r.db.Raw(`SELECT extract(epoch FROM next_due-clock_timestamp()) FROM task_runs
+			WHERE task_id=? AND phase='reserved' AND stage=2 AND reason_code='enhancement_waiting'
+			  AND lease_until IS NULL AND lease_owner=''`, id).Row().Scan(&delay)
+		if err != nil || delay > 5 || r.stage2.Load() != 1 {
+			t.Fatalf("enhancement attempts=%d delay=%.3fs err=%v", r.stage2.Load(), delay, err)
+		}
+		mediaSQL(t, r.db, "UPDATE task_runs SET next_due=now() WHERE task_id=?", id)
+		worker.PollOnce(t.Context())
+		if run := readRun(t, r.db, id); run.Phase != "bound" || r.stage1.Load() != 1 || r.stage2.Load() != 2 {
+			t.Fatalf("stage=%s draft=%d enhancement=%d", run.Phase, r.stage1.Load(), r.stage2.Load())
+		}
+	})
 	t.Run("rule migration preview", func(t *testing.T) {
 		r := setupMediaCascade(t, 2)
 		legacy, _ := createTestForwardRule(t, r.app, "legacy mixed units", "volcengine", "视频", map[string]any{

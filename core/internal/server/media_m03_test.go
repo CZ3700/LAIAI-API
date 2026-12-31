@@ -172,6 +172,32 @@ func TestM03Leases(t *testing.T) {
 		if err := r.db.Raw("SELECT extract(epoch FROM next_due-clock_timestamp()) FROM task_runs WHERE task_id=?", id).Scan(&wait).Error; err != nil || wait < 59 {
 			t.Fatalf("retry after wait=%f error=%v", wait, err)
 		}
+		var due time.Time
+		if err := r.db.Raw("SELECT next_due FROM task_runs WHERE task_id=?", id).Row().Scan(&due); err != nil {
+			t.Fatal(err)
+		}
+		for _, status := range []string{"future-provider-state", "queued", "running"} {
+			if status == "queued" {
+				mediaSQL(t, r.db, "UPDATE task_runs SET unknown_status_count=1 WHERE task_id=?", id)
+			}
+			postMediaEvent(t, r, id, "overloaded", status)
+			if n := r.app.srv.taskService.PollBoundDue(t.Context()); n != 0 {
+				t.Fatalf("%s callback bypassed Retry-After: %d early polls", status, n)
+			}
+		}
+		var kept bool
+		err := r.db.Raw("SELECT phase='running' AND poll_count=1 AND unknown_status_count=0 AND next_due=? FROM task_runs WHERE task_id=?", due, id).Row().Scan(&kept)
+		if err != nil || !kept {
+			t.Fatalf("running callback lost retry schedule: %v", err)
+		}
+		// Reaching the unknown-status cap suspends polls until a known status
+		// arrives. That is distinct from waiting for a provider's retry timer.
+		mediaSQL(t, r.db, "UPDATE task_runs SET unknown_status_count=3,next_due=deadline WHERE task_id=?", id)
+		path, sid := signedMediaEvent(t, r, id)
+		w, _ := mediaReq(r.other, "POST", path, "", fmt.Sprintf(`{"id":"overloaded","safety_identifier":%q,"status":"running"}`, sid), nil)
+		if w.Code != 200 || r.app.srv.taskService.PollBoundDue(t.Context()) != 1 {
+			t.Fatalf("known status did not resume suspended polling: callback=%d", w.Code)
+		}
 	})
 }
 

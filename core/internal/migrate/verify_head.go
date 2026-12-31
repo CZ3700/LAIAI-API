@@ -106,7 +106,7 @@ SELECT EXISTS(SELECT 1 FROM keys WHERE indisprimary AND cols=ARRAY['id'])
    AND EXISTS(SELECT 1 FROM pg_catalog.pg_class WHERE oid='invocation_attempts'::regclass AND relkind='p')
    AND EXISTS(SELECT 1 FROM pg_catalog.pg_proc p
               WHERE p.pronamespace=current_schema()::regnamespace
-                AND p.oid=to_regprocedure('laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz)')
+                AND p.oid=to_regprocedure('laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz,timestamptz)')
                 AND p.prokind='f' AND p.prorettype='void'::regtype AND NOT p.prosecdef AND p.provolatile='v'
                 AND has_function_privilege(p.oid,'EXECUTE'))
    AND EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='users'::regclass AND attname='uid' AND NOT attisdropped)`

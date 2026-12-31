@@ -19,14 +19,14 @@ func (s *Service) simpleRunningPoll(t *Task, result QueryResult, reason string) 
 }
 
 // Either rejected write aborts both. Do not retry a possibly committed poll.
-func (s *Service) writeRunningPoll(ctx context.Context, t *Task, delay time.Duration) error {
-	const statement = `SELECT laiai_poll_progress($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`
+func (s *Service) writeRunningPoll(ctx context.Context, t *Task, delay time.Duration, observed time.Time) error {
+	const statement = `SELECT laiai_poll_progress($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
 	r := t.run
 	_, err := s.DB.Statement.ConnPool.ExecContext(
 		ctx, statement,
 		t.ID, t.TaskID, t.Status, t.ChannelID, t.UpstreamTaskID,
 		r.LeaseOwner, r.LeaseEpoch, r.Revision,
-		delay.Milliseconds(), s.DB.NowFunc(),
+		delay.Milliseconds(), s.DB.NowFunc(), observed,
 	)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "LP001" {

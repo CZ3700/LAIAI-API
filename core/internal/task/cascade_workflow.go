@@ -175,7 +175,10 @@ func (s *Service) enhancementInput(ctx context.Context, t *Task, cm *cascadeTask
 	return SubmitInput{Model: cm.S2Model, Params: params, RawBody: params}, nil
 }
 
-func (s *Service) runEnhancement(ctx context.Context, t *Task) {
+func (s *Service) runEnhancement(ctx context.Context, t *Task, clock pollClock) {
+	retry := func(reason string) {
+		_ = s.finishPoll(ctx, t, clock.now(), QueryResult{}, 0, reason)
+	}
 	cm := parseTaskRequestMeta(t.RequestMetaJSON).Cascade
 	if cm == nil || cm.Stage != 2 || cm.Engine != "volc" || cm.S2RouteEnc == "" || t.run.Attempt >= maxSubmitAttempts {
 		t.terminalReason = "enhancement_unavailable"
@@ -192,18 +195,18 @@ func (s *Service) runEnhancement(ctx context.Context, t *Task) {
 	next.ChannelID, next.ChannelConfigID, next.CredentialID = cm.S2ChannelID, cm.S2ConfigID, cm.S2CredentialID
 	ch, id, key, enc, err := s.continuationChannel(ctx, &next)
 	if err != nil {
-		_ = s.finishPoll(ctx, t, QueryResult{}, 0, "credential_unavailable")
+		retry("credential_unavailable")
 		return
 	}
 	fwd, err := s.fixedRoute(&next, ch)
 	if err != nil || fwd == nil || fwd.TargetType != "volcengine_media_enhance" {
-		_ = s.finishPoll(ctx, t, QueryResult{}, 0, "route_unavailable")
+		retry("route_unavailable")
 		return
 	}
 	dispatch := idgen.NewTaskLogID()
 	in, err := s.enhancementInput(ctx, t, cm, dispatch)
 	if err != nil {
-		_ = s.finishPoll(ctx, t, QueryResult{}, 0, "draft_unavailable")
+		retry("draft_unavailable")
 		return
 	}
 	ad := volcMediaEnhanceTask{}
@@ -215,7 +218,7 @@ func (s *Service) runEnhancement(ctx context.Context, t *Task) {
 	}
 	_, sendErr, mayRetry := s.dispatchCreate(ctx, t, ch, ad, fwd, req, mediaPolicy{}, id, key, enc, t.BillingDetail, dispatch, t.run.Attempt)
 	if mayRetry || errors.Is(sendErr, ErrConcurrencyLimit) {
-		_ = s.finishPoll(ctx, t, QueryResult{}, 0, "enhancement_waiting")
+		retry("enhancement_waiting")
 	}
 }
 

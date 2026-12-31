@@ -75,7 +75,7 @@ WITH versions AS (
                      AND NOT a.attisdropped AND a.atttypid='int2'::regtype
                      AND a.attnotnull AND a.atthasdef) AS studio_ok,
         EXISTS(SELECT 1 FROM pg_proc p
-               WHERE p.oid=to_regprocedure('public.laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz)')
+               WHERE p.oid=to_regprocedure('public.laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz,timestamptz)')
                  AND p.prokind='f' AND p.prorettype='void'::regtype
                  AND NOT p.prosecdef AND p.provolatile='v') AS progress_ok,
         (SELECT count(*) FROM added) + (SELECT count(*) FROM relations WHERE relname='invocation_attempts') AS head_names,

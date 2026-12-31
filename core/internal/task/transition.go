@@ -566,6 +566,12 @@ func (s *Service) progressReceipt(ctx context.Context, t *Task, result QueryResu
 		}
 		if running || phase != r.Phase || result.UnknownStatusHash != "" || r.UnknownStatusCount != 0 {
 			updates := clearLease()
+			// Progress events must preserve Retry-After. Resume a suspended run
+			// once its status is known, or fetch a completed artifact immediately.
+			resume := r.UnknownStatusCount >= maxUnknownPolls && result.Status != ""
+			if r.PollCount > 0 && result.Status != StatusSucceeded && !resume {
+				delete(updates, "next_due")
+			}
 			reason := noteVendorStatus(updates, r, result, false, "")
 			if err := advanceRun(tx, r, phase, reason, updates); err != nil {
 				return err

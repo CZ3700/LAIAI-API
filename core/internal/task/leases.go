@@ -237,6 +237,9 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 }
 
 func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
+	// The cutoff was just read from PostgreSQL. Start tracking elapsed time
+	// here so time spent waiting to claim a page is counted exactly once.
+	clock := pollClock{base: scan.cutoff, started: time.Now()}
 	slots := s.PollConcurrency
 	if slots <= 0 {
 		slots = 16
@@ -288,7 +291,7 @@ func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
 				claimed[rows[i].TaskID] = struct{}{}
 			}
 			go func() {
-				s.pollLeased(ctx, &rows[i], reads)
+				s.pollLeased(ctx, &rows[i], reads, clock)
 				finished <- struct{}{}
 			}()
 		}
@@ -344,7 +347,26 @@ func ownedRun(db *gorm.DB, r *taskRun) *gorm.DB {
     )`, r.TaskID, r.LeaseOwner, r.LeaseEpoch, r.Revision)
 }
 
-func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) {
+// A lower bound on database time. A backward step must not shorten a lease
+// renewal or turn a fresh Retry-After into an immediately eligible poll.
+type pollClock struct {
+	base, started time.Time
+}
+
+func (c pollClock) now() time.Time {
+	return c.base.Add(time.Since(c.started))
+}
+
+func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads, clock pollClock) {
+	if t.run.LeaseUntil == nil {
+		return
+	}
+	// A later database grant can raise this bound. Capture it once, before
+	// either renewal or enhanced dispatch can replace the original lease.
+	granted := t.run.LeaseUntil.Add(-s.leaseDuration().Truncate(time.Millisecond))
+	if granted.After(clock.now()) {
+		clock = pollClock{base: granted, started: time.Now()}
+	}
 	if t.Stage == 2 && t.Phase == phaseReserved {
 		if t.ReasonCode == submitRejected {
 			// A known rejection authorizes only retrying the refund.
@@ -352,7 +374,7 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 			s.settleFailure(t, submitRejected, false)
 			return
 		}
-		s.runEnhancement(parent, t)
+		s.runEnhancement(parent, t, clock)
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -367,7 +389,9 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 		defer tick.Stop()
 		for ctx.Err() == nil {
 			res := ownedRun(s.DB.WithContext(ctx), &lease).
-				Update("lease_until", gorm.Expr("clock_timestamp()+? * interval '1 ms'", s.leaseDuration().Milliseconds()))
+				Update("lease_until", gorm.Expr(
+					"GREATEST(lease_until,GREATEST(clock_timestamp(),?::timestamptz)+? * interval '1 ms')",
+					clock.now(), s.leaseDuration().Milliseconds()))
 			if requireChange(res) != nil {
 				cancel()
 				return
@@ -410,7 +434,7 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 		s.settleCancel(t, "cancelled upstream")
 		return
 	}
-	if err := s.finishPoll(ctx, t, result, after, reason); err != nil && !errors.Is(err, errStaleRun) && ctx.Err() == nil {
+	if err := s.finishPoll(ctx, t, clock.now(), result, after, reason); err != nil && !errors.Is(err, errStaleRun) && ctx.Err() == nil {
 		s.Log.Warn("task poll progress commit failed", "task", t.TaskID)
 	}
 }
@@ -543,7 +567,7 @@ func noteVendorStatus(updates map[string]any, r *taskRun, result QueryResult, po
 	return reason
 }
 
-func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, after time.Duration, reason string) error {
+func (s *Service) finishPoll(ctx context.Context, t *Task, observed time.Time, result QueryResult, after time.Duration, reason string) error {
 	r := t.run
 	phase := r.Phase
 	running := result.Status == StatusRunning && t.Status == StatusQueued
@@ -557,7 +581,7 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 	}
 	delay := pollDelay(r, after)
 	if s.simpleRunningPoll(t, result, reason) {
-		return s.writeRunningPoll(ctx, t, delay)
+		return s.writeRunningPoll(ctx, t, delay, observed)
 	}
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		updates := map[string]any{"poll_attempts": gorm.Expr("poll_attempts+1")}
@@ -574,7 +598,7 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 		}
 		progress := map[string]any{
 			"phase": phase, "reason_code": reason, "poll_count": r.PollCount + 1, "revision": r.Revision + 1,
-			"next_due":    gorm.Expr("LEAST(deadline,clock_timestamp()+? * interval '1 ms')", delay.Milliseconds()),
+			"next_due":    gorm.Expr("LEAST(deadline,GREATEST(clock_timestamp(),?::timestamptz)+? * interval '1 ms')", observed, delay.Milliseconds()),
 			"lease_owner": "", "lease_until": nil,
 		}
 		progress["reason_code"] = noteVendorStatus(progress, r, result, true, reason)

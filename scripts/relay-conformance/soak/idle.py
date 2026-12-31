@@ -4,7 +4,9 @@ import argparse
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -113,16 +115,31 @@ def passed(samples, code, probe=False):
         and s["p95_ns"] <= 2 * NS for s in samples)
 
 
+def ci_postgres():
+    # Only the disposable database already used by pg-migrate. Never accept
+    # an arbitrary DSN or let a local run fall back to environment settings.
+    service = os.getenv("PG_SERVICE", "")
+    dsn = os.getenv("LAIAI_PG_TEST_DSN", "")
+    target = r"postgres://laiai(?::[^@/\s?#]+)?@127\.0\.0\.1:5432/laiai_ci\?sslmode=disable"
+    require(os.getenv("GITHUB_ACTIONS") == "true" and re.fullmatch("[a-f0-9]{64}", service)
+            and re.fullmatch(target, dsn), "expected disposable pg-migrate service")
+    return dsn, run("docker", "exec", service, "postgres", "--version")
+
+
 def measure(candidate, pg_bin, race, probe):
     rev = revision(candidate, "candidate")
     go = run("go", "version", cwd=candidate)
-    pg = run(pg_bin / "postgres", "--version")
+    if pg_bin is None:
+        dsn, pg = ci_postgres()
+    else:
+        pg = run(pg_bin / "postgres", "--version")
     require(go.startswith("go version go1.26.10 ") and "PostgreSQL) 16." in pg, "need Go 1.26.10 and PostgreSQL 16")
     data = patch((candidate / LOOP).read_text(), (candidate / TEST).read_text(), probe=probe).encode()
     with tempfile.TemporaryDirectory(prefix="idle-", dir="/tmp") as name, ExitStack() as stack:
         root = Path(name).resolve()
-        spawn_pg(root, pg_bin, stack)
-        dsn = "postgres://cutover@/postgres?" + urlencode(dict(host=str(root / "sock"), port=55432, sslmode="disable"))
+        if pg_bin is not None:
+            spawn_pg(root, pg_bin, stack)
+            dsn = "postgres://cutover@/postgres?" + urlencode(dict(host=str(root / "sock"), port=55432, sslmode="disable"))
         source, overlay = root / "scan.go", root / "overlay.json"
         source.write_bytes(data)
         overlay.write_text(json.dumps({"Replace": {str(candidate / TEST): str(source)}}))
@@ -146,14 +163,16 @@ def measure(candidate, pg_bin, race, probe):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--candidate", type=Path, default=ROOT)
-    p.add_argument("--pg-bin", type=Path, required=True)
+    pg = p.add_mutually_exclusive_group(required=True)
+    pg.add_argument("--pg-bin", type=Path)
+    pg.add_argument("--ci-postgres", action="store_true", help="use the pg-migrate job's disposable database")
     p.add_argument("--race", action="store_true")
     p.add_argument("--probe", action="store_true",
                    help="use the PostgreSQL early bound poll, otherwise exercise the full one-second fallback")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     require(not a.out.exists() and a.out.parent.is_dir(), "use a fresh output path")
-    report = measure(a.candidate.resolve(), a.pg_bin.resolve(), a.race, a.probe)
+    report = measure(a.candidate.resolve(), None if a.ci_postgres else a.pg_bin.resolve(), a.race, a.probe)
     with a.out.open("x") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

@@ -605,6 +605,22 @@ jobs:
           LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
           GOPROXY: https://proxy.golang.org,direct
 
+      - name: Check 1000 bound polls after an empty scan on Linux
+        if: github.event_name == 'workflow_dispatch' && inputs.full_pg && steps.detect.outputs.run_kernel_pg == 'true'
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+          LAIAI_PG_TEST_DSN: postgres://laiai:laiai-ci-password@127.0.0.1:5432/laiai_ci?sslmode=disable
+        run: |
+          status=0
+          for mode in regular race; do
+            flags=()
+            if [[ "$mode" == race ]]; then flags+=(--race); fi
+            echo "Idle poll mode=$mode candidate=$GITHUB_SHA"
+            python3 -I -B scripts/relay-conformance/soak/idle.py --ci-postgres --probe \
+              "${flags[@]}" --out "$RUNNER_TEMP/idle-$mode.json" || status=1
+          done
+          exit "$status"
+
       - name: Skip PostgreSQL checks (no migration/DB changes)
         if: steps.detect.outputs.run_smoke != 'true' && steps.detect.outputs.run_kernel_pg != 'true'
         run: echo "No migrations, DB tools, or upgrade scripts changed — skipping pg-migrate checks."
