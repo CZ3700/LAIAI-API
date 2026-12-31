@@ -50,7 +50,7 @@ timed() {
 }
 
 # Use unmodified SQL files, with separate directories for the staged run.
-for n in 11 13 14 27; do
+for n in 11 13 14 27 28; do
     mkdir "$work/m$n"
     head -n "$n" "$migrations/versions.txt" >"$work/manifest"
     while IFS= read -r name; do
@@ -147,23 +147,25 @@ apply part14 "$work/m14" 1 14
 index_times part14
 apply part27 "$work/m27" 13 27
 verify_version 27 "$work/m27"
-apply part28 "$migrations" 1 28
-verify_version 28 "$migrations"
+apply part28 "$work/m28" 1 28
+verify_version 28 "$work/m28"
+apply part29 "$migrations" 1 29
+verify_version 29 "$migrations"
 
 database=volume_clone
-apply once28 "$migrations" 17 28
-index_times once28
-verify_version 28 "$migrations"
+apply once29 "$migrations" 18 29
+index_times once29
+verify_version 29 "$migrations"
 # Exercise a nonempty studio table as well as the built-in seeds on restore.
 db -c "INSERT INTO playground_2026_user_prefs (user_id, prefs_json)
        SELECT min(id), '{\"favorites\":[]}' FROM users"
 snapshot head
-timed dump28 dump new
+timed dump29 dump new
 database=volume_recovered
-timed restore28 restore new
+timed restore29 restore new
 snapshot recovered
 same head recovered
-verify_version 28 "$migrations"
+verify_version 29 "$migrations"
 
 # Destructive controls run only in the throwaway third database, after
 # matching both transfers. Check that only the intended row/sequence differs.
@@ -184,16 +186,19 @@ reject_layout() {
 }
 reject_layout 11
 db -c 'ALTER TABLE playground_2026_workflow_assets RENAME TO missing_links'
-reject_layout 28
+reject_layout 29
 db -c 'ALTER TABLE missing_links RENAME TO playground_2026_workflow_assets'
 db -c 'ALTER TABLE api_keys RENAME only_playground_2026 TO missing_marker'
-reject_layout 28
+reject_layout 29
 db -c 'ALTER TABLE api_keys RENAME missing_marker TO only_playground_2026'
-layout 28
+db -c 'ALTER FUNCTION laiai_poll_progress RENAME TO missing_poll'
+reject_layout 29
+db -c 'ALTER FUNCTION missing_poll RENAME TO laiai_poll_progress'
+layout 29
 db -c "UPDATE invocation_contents SET response_content = 'changed' WHERE invocation_id = 100"
 changed rel:invocation_contents
 db -c "UPDATE invocation_contents SET response_content = 'output-100' WHERE invocation_id = 100"
 db -c "SELECT nextval(pg_get_serial_sequence('users', 'id'))" >/dev/null
 changed seq:users_id_seq
-echo "dump11_bytes=$(wc -c <"$work/old.dump") dump28_bytes=$(wc -c <"$work/new.dump")"
-echo "PASS scale=$scale backups=2 restores=2 heads=3 controls=5"
+echo "dump11_bytes=$(wc -c <"$work/old.dump") dump29_bytes=$(wc -c <"$work/new.dump")"
+echo "PASS scale=$scale backups=2 restores=2 heads=4 controls=6"

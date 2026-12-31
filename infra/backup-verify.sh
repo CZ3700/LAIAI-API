@@ -71,7 +71,7 @@ case "$3," in "$actual,"*) ;; *) exit 18 ;; esac
 query -c 'SELECT 1 FROM public.users, public.api_keys, public.channels,
           public.ledger_accounts, public.ledger_holds, public.ledger_journal LIMIT 0' >/dev/null || exit 19
 case "$count" in
-  11|27|28) printf '%s\n' "$4" | query -v expected="$count" -f - >/dev/null || exit 20 ;;
+  11|27|28|29) printf '%s\n' "$4" | query -v expected="$count" -f - >/dev/null || exit 20 ;;
 esac
 printf '%s\n' "$count"
 RESTORE

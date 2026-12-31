@@ -549,7 +549,7 @@ jobs:
           root="$PWD/scripts/relay-conformance/upgrade"
           expected=$(find migrations -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')
           echo "Checking PostgreSQL layout for expected=${expected}"
-          if [ "${expected}" = "11" ] || [ "${expected}" = "27" ] || [ "${expected}" = "28" ]; then
+          if [ "${expected}" = "11" ] || [ "${expected}" = "27" ] || [ "${expected}" = "28" ] || [ "${expected}" = "29" ]; then
             docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -v expected="${expected}" -f - < "$root/pg-layout.sql"
             docker exec -i "$PG_SERVICE" psql -X -qAt -w -U laiai -d laiai_ci -f - < "$root/pg-drain.sql"
           else
@@ -568,7 +568,7 @@ jobs:
             --mount "type=bind,source=$root,target=/cases,readonly" \
             --entrypoint /bin/sh postgres:16-alpine /cases/test-pg-drain.sh
 
-      - name: Exercise direct and staged upgrades from 0011 through 0028 and recover both snapshots
+      - name: Exercise direct and staged upgrades from 0011 through 0029 and recover both snapshots
         if: steps.detect.outputs.run_kernel_pg == 'true' || steps.detect.outputs.run_upgrade_fixtures == 'true'
         timeout-minutes: 8
         run: |
