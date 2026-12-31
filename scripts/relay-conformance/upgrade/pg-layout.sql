@@ -1,5 +1,5 @@
 -- An inventory of known layouts, not a migration or cutover command.
--- Run with psql -X -v expected=11, -v expected=27, or -v expected=28 in the public schema.
+-- Run with psql -X -v expected=11, 27, 28 or 29 in the public schema.
 -- Only the migration history and catalog metadata are read.
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -40,7 +40,8 @@ WITH versions AS (
         '0025_task_step_trace_pg',
         '0026_adapter_account_pg',
         '0027_key_usage_checkpoints_pg',
-        '0028_playground_2026_pg'
+        '0028_playground_2026_pg',
+        '0029_poll_progress_pg'
     ]::text[] AS manifest, :'expected'::integer AS n
 ), relations AS (
     SELECT c.relname, c.oid, c.relkind
@@ -73,6 +74,10 @@ WITH versions AS (
                    WHERE r.relname='api_keys' AND a.attname='only_playground_2026'
                      AND NOT a.attisdropped AND a.atttypid='int2'::regtype
                      AND a.attnotnull AND a.atthasdef) AS studio_ok,
+        EXISTS(SELECT 1 FROM pg_proc p
+               WHERE p.oid=to_regprocedure('public.laiai_poll_progress(bigint,varchar,varchar,bigint,varchar,varchar,bigint,bigint,bigint,timestamptz)')
+                 AND p.prokind='f' AND p.prorettype='void'::regtype
+                 AND NOT p.prosecdef AND p.provolatile='v') AS progress_ok,
         (SELECT count(*) FROM added) + (SELECT count(*) FROM relations WHERE relname='invocation_attempts') AS head_names,
         EXISTS(SELECT 1 FROM relations WHERE relname='invocation_attempts' AND relkind='p') AS has_partitions,
         (SELECT array_agg(a.attname::text ORDER BY k.pos)
@@ -91,11 +96,11 @@ WITH versions AS (
 ), checks AS (
     SELECT current_setting('transaction_read_only') = 'on' AS read_only,
            current_setting('server_version_num')::integer / 10000 = 16 AS pg16,
-           n IN (11,27,28) AND applied=manifest[1:n] AS history_ok,
-           common_ok AND (n <> 28 OR studio_ok) AND CASE
+           n IN (11,27,28,29) AND applied=manifest[1:n] AS history_ok,
+           common_ok AND (n < 28 OR studio_ok) AND (n < 29 OR progress_ok) AND CASE
             WHEN n = 11 THEN legacy_tables=2 AND head_names=0 AND NOT has_uid AND
                 daily_pk=ARRAY['stat_date','org_id','model'] AND daily_dims IS NULL
-            WHEN n IN (27,28) THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
+            WHEN n IN (27,28,29) THEN legacy_names=0 AND head_tables=17 AND has_partitions AND has_uid AND
                 daily_pk=ARRAY['id'] AND daily_dims=ARRAY['stat_date','org_id','user_id','model','api_key_id','channel_id','action_type']
             ELSE false
            END AS tables_ok

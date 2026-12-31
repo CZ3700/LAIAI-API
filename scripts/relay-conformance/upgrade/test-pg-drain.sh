@@ -56,6 +56,12 @@ expect() {
 expect invalid
 db -c "INSERT INTO schema_migrations VALUES ('0027_key_usage_checkpoints_pg')"
 expect
+db -c "INSERT INTO schema_migrations VALUES ('0028_playground_2026_pg')"
+expect
+db -c "INSERT INTO schema_migrations VALUES ('0029_unknown')"
+expect invalid
+db -c "UPDATE schema_migrations SET version='0029_poll_progress_pg' WHERE version='0029_unknown'"
+expect
 db <<'SQL'
 INSERT INTO tasks VALUES ('succeeded'),('failed'),('cancelled');
 INSERT INTO task_runs VALUES ('terminal');

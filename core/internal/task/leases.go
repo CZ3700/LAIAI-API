@@ -137,25 +137,28 @@ func readClaimedTasks(rows *sql.Rows, limit int) ([]Task, error) {
 // the run, in which case a free sibling must still proceed. Recheck live
 // eligibility on UPDATE, since a due page conveys no ownership.
 func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time.Time, taskID string) ([]Task, error) {
-	if len(candidates) == 0 || s.draining.Load() {
+	if len(candidates) == 0 || s.draining.Load() || s.DB.DryRun {
 		return nil, nil
 	}
 	var rows []Task
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claimed, err := tx.Raw(`WITH picked AS MATERIALIZED (
+		claimed, err := tx.Statement.ConnPool.QueryContext(ctx, `WITH picked AS MATERIALIZED (
             SELECT t.* FROM tasks t
             JOIN task_runs s ON s.task_id=t.task_id
-            WHERE t.task_id=ANY(?::varchar[]) AND t.workflow_version=2 AND t.status IN ('queued','running')
+            WHERE t.task_id=ANY($1::varchar[]) AND t.workflow_version=2 AND t.status IN ('queued','running')
             ORDER BY t.task_id FOR UPDATE OF t,s SKIP LOCKED
         )
-        UPDATE task_runs r SET lease_owner=?,lease_epoch=r.lease_epoch+1,
-            lease_until=clock_timestamp()+? * interval '1 ms'
+        UPDATE task_runs r SET lease_owner=$2,lease_epoch=r.lease_epoch+1,
+            lease_until=clock_timestamp()+$3 * interval '1 ms'
         FROM picked WHERE picked.task_id=r.task_id
             AND ((picked.upstream_task_id<>'' AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
-            AND (r.next_due<=? OR r.task_id=?)
-            AND r.unknown_status_count<? AND r.deadline>clock_timestamp()
-        RETURNING `+claimedRunColumns+", "+claimedTaskColumns, pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(), cutoff, taskID, maxUnknownPolls).Rows()
+            AND (r.next_due<=$4 OR r.task_id=$5)
+            AND r.unknown_status_count<$6 AND r.deadline>clock_timestamp()
+        RETURNING `+claimedRunColumns+", "+claimedTaskColumns,
+			pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(),
+			cutoff, taskID, maxUnknownPolls,
+		)
 		if err != nil {
 			return err
 		}
@@ -233,17 +236,17 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 	return total
 }
 
-// Coalesce neighbouring completions for a short database batch. Never
-// reserve leases for queued work or wait for a slow peer to free every slot.
+// Refill once half the slots are free or the coalescing window ends.
+// Drain any completions already waiting before the next claim.
 func waitForPollSlots(finished <-chan struct{}, busy int) int {
 	if busy > 0 && busy == cap(finished) {
 		<-finished
 		busy--
-		if busy > cap(finished)/4 {
+		if busy > cap(finished)/2 {
 			timer := time.NewTimer(2 * time.Millisecond)
 			defer timer.Stop()
 		batch:
-			for busy > cap(finished)/4 {
+			for busy > cap(finished)/2 {
 				select {
 				case <-finished:
 					busy--
@@ -289,28 +292,34 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
-	// Use an immutable copy for the renewal goroutine. A callback or a newer
-	// owner invalidates the revision, and loss of authority cancels HTTP.
+	// Fast polls end before renewal, so only start a goroutine when due.
+	// A change of ownership invalidates the immutable lease and cancels HTTP.
 	lease := *t.run
-	go func() {
+	interval := max(time.Millisecond, s.leaseDuration()/3)
+	renewal := time.AfterFunc(interval, func() {
 		defer close(done)
-		renewal := time.NewTicker(max(time.Millisecond, s.leaseDuration()/3))
-		defer renewal.Stop()
-		for {
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			res := ownedRun(s.DB.WithContext(ctx), &lease).
+				Update("lease_until", gorm.Expr("clock_timestamp()+? * interval '1 ms'", s.leaseDuration().Milliseconds()))
+			if requireChange(res) != nil {
+				cancel()
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-renewal.C:
-				res := ownedRun(s.DB.WithContext(ctx), &lease).
-					Update("lease_until", gorm.Expr("clock_timestamp()+? * interval '1 ms'", s.leaseDuration().Milliseconds()))
-				if requireChange(res) != nil {
-					cancel()
-					return
-				}
+			case <-tick.C:
 			}
 		}
+	})
+	defer func() {
+		cancel()
+		if !renewal.Stop() {
+			<-done
+		}
 	}()
-	defer func() { cancel(); <-done }()
 	result, after, reason := s.readRemote(ctx, t, reads)
 	if ctx.Err() != nil {
 		return
@@ -342,26 +351,10 @@ func (s *Service) pollLeased(parent context.Context, t *Task, reads *pollReads) 
 }
 
 func (s *Service) continuationChannel(ctx context.Context, t *Task) (*relay.Channel, uint64, string, string, error) {
-	return s.loadContinuation(ctx, t, nil)
-}
-
-func (s *Service) loadContinuation(ctx context.Context, t *Task, reads *pollReads) (*relay.Channel, uint64, string, string, error) {
-	ch, err := reads.channel(ctx, t, func() (*relay.Channel, error) {
-		return relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
-	})
+	ch, err := s.loadPollChannel(ctx, t, nil)
 	if err != nil {
 		return nil, 0, "", "", errUnavailable
 	}
-	if t.ChannelConfigID != 0 {
-		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
-		if ch.SelectedConfigID != t.ChannelConfigID {
-			return nil, 0, "", "", errUnavailable
-		}
-	}
-	if !taskTargetMatches(t, ch) {
-		return nil, 0, "", "", errUnavailable
-	}
-	ch = ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel)
 	id, credential, enc, err := s.taskCredential(ctx, t, ch)
 	if err != nil {
 		return nil, 0, "", "", errUnavailable
@@ -369,34 +362,55 @@ func (s *Service) loadContinuation(ctx context.Context, t *Task, reads *pollRead
 	return ch, id, credential, enc, nil
 }
 
+func (s *Service) loadPollChannel(ctx context.Context, t *Task, reads *pollReads) (*relay.Channel, error) {
+	ch, err := reads.channel(ctx, t, func() (*relay.Channel, error) {
+		return relay.LoadChannelForID(s.DB.WithContext(ctx), t.ChannelID)
+	})
+	if err != nil {
+		return nil, errUnavailable
+	}
+	if t.ChannelConfigID != 0 {
+		relay.HydrateChannelConfig(s.DB.WithContext(ctx), ch, t.ChannelConfigID)
+	}
+	if !taskTargetMatches(t, ch) {
+		return nil, errUnavailable
+	}
+	return ch.ForTaskContinuation(t.dispatchModel(), t.UpstreamModel), nil
+}
+
 func (s *Service) readRemote(ctx context.Context, t *Task, reads *pollReads) (QueryResult, time.Duration, string) {
-	ch, credID, credential, enc, err := s.loadContinuation(ctx, t, reads)
+	ch, err := s.loadPollChannel(ctx, t, reads)
 	if err != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
-	fwd, err := s.fixedRoute(t, ch)
-	if err != nil {
-		return QueryResult{}, 0, "route_unavailable"
+	route, reason := s.resolvePollRoute(ctx, t, ch)
+	if reason != "" {
+		return QueryResult{}, 0, reason
 	}
-	ad, err := s.taskAdaptor(ctx, ch, fwd, t.OrgID, t.APIKeyID, t.dispatchModel(), t.TaskID, t)
-	if err != nil {
-		return QueryResult{}, 0, "adapter_unavailable"
-	}
-	ctx, err = s.authorizeVeo(ctx, ad, credID, credential)
+	ad := route.adapter
+	ctx, err = s.authorizeVeo(ctx, ad, route.id, route.credential)
 	if err != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
 	if _, ok := ad.(midjourneyTask); ok {
 		ad = midjourneyTask{mode: mjMode(parseTaskRequestMeta(t.RequestMetaJSON).InboundPath)}
 	}
-	req, err := buildTaskQueryRequest(ctx, ad, ch, fwd, credential, t.UpstreamTaskID)
+	req, err := buildTaskQueryRequest(ctx, ad, ch, route.forward, route.credential, t.UpstreamTaskID)
 	if err != nil {
 		return QueryResult{}, 0, "query_invalid"
 	}
-	if s.validateDispatchCredential(ctx, ch, t.OrgID, credID, t.dispatchModel(), enc) != nil {
+	if route.direct == nil && s.validateDispatchCredential(ctx, ch, t.OrgID, route.id, t.dispatchModel(), route.enc) != nil {
 		return QueryResult{}, 0, "credential_unavailable"
 	}
-	slot, err := s.continuationSlot(ctx, t, ch, t.run.PollCount, credID, t.dispatchModel(), enc)
+	slot, err := s.checkedContinuationSlot(ctx, t, ch, t.run.PollCount, func(slot *dispatchSlot) error {
+		if route.direct != nil {
+			return route.direct.Validate(slot.Context, &slot.credential)
+		}
+		if usesNativeTask(ch.Provider, ch.Converter) && !s.acceptsNativeTask(slot.Context, t.OrgID, t.APIKeyID, t.TaskID) {
+			return relay.ErrAdapterUnavailable
+		}
+		return slot.credential.Validate(slot.Context, s.DB, ch, t.OrgID, route.id, t.dispatchModel(), route.enc)
+	})
 	if err != nil {
 		return QueryResult{}, 0, "dispatch_unavailable"
 	}
@@ -408,7 +422,7 @@ func (s *Service) readRemote(ctx context.Context, t *Task, reads *pollReads) (Qu
 		return QueryResult{}, 0, "query_unavailable"
 	}
 	defer resp.Body.Close()
-	slot.credential.Record(ctx, s.DB, ch, credID, t.dispatchModel(), enc, resp)
+	slot.credential.Record(ctx, s.DB, ch, route.id, t.dispatchModel(), route.enc, resp)
 	after := retryAfter(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		slot.outcome(resp, nil)
@@ -477,6 +491,9 @@ func (s *Service) finishPoll(ctx context.Context, t *Task, result QueryResult, a
 		}
 	}
 	delay := pollDelay(r, after)
+	if s.simpleRunningPoll(t, result, reason) {
+		return s.writeRunningPoll(ctx, t, delay)
+	}
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		updates := map[string]any{"poll_attempts": gorm.Expr("poll_attempts+1")}
 		if t.Provider == xaiProvider && result.VendorProgress > 0 && result.VendorProgress < 100 {

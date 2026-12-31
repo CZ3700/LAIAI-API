@@ -47,6 +47,9 @@ func TestPGVerifyStartupDoesNotMigrate(t *testing.T) {
 		{"missing-migration", "ALTER TABLE schema_migrations RENAME TO held_history", "ALTER TABLE held_history RENAME TO schema_migrations"},
 		{"mismatched-history", "UPDATE schema_migrations SET version='0027_unexpected' WHERE version='0027_key_usage_checkpoints_pg'", "UPDATE schema_migrations SET version='0027_key_usage_checkpoints_pg' WHERE version='0027_unexpected'"},
 		{"missing-table", "ALTER TABLE task_steps RENAME TO held_steps", "ALTER TABLE held_steps RENAME TO task_steps"},
+		{name: "missing-poll-function",
+			damage:  "ALTER FUNCTION laiai_poll_progress RENAME TO held_poll",
+			restore: "ALTER FUNCTION held_poll RENAME TO laiai_poll_progress"},
 		{"old-name", "CREATE VIEW invocations AS SELECT id FROM logs", "DROP VIEW invocations"},
 		{"partial-index", "DROP INDEX uidx_usage_daily_stats_dims; CREATE UNIQUE INDEX uidx_usage_daily_stats_dims ON usage_daily_stats (stat_date, org_id, user_id, model,api_key_id,channel_id,action_type) WHERE org_id>0", "DROP INDEX uidx_usage_daily_stats_dims; CREATE UNIQUE INDEX uidx_usage_daily_stats_dims ON usage_daily_stats (stat_date, org_id, user_id, model,api_key_id,channel_id,action_type)"},
 	} {

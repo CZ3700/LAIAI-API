@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +37,8 @@ type extensionReference struct {
 func (extensionReference) TableName() string { return "adapter_references" }
 
 func extensionReferenceHash(reference string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(reference)))
+	hash := sha256.Sum256([]byte(reference))
+	return hex.EncodeToString(hash[:])
 }
 
 func (s *ExtensionStore) activeReference(ctx context.Context, orgID, keyID uint64, kind, id string) (*extensionReference, error) {
@@ -66,8 +68,22 @@ func (s *ExtensionStore) activeReference(ctx context.Context, orgID, keyID uint6
 	return &found, nil
 }
 
+const builtinTaskAvailable = `NOT EXISTS (
+	SELECT 1 FROM adapter_references WHERE org_id=$1 AND api_key_id=$2 AND ref_kind='task' AND ref_hash=$3
+)`
+
 // Native routing checks ownership even when there are no trusted publishers.
 func (s *ExtensionStore) AcceptsBuiltinTask(ctx context.Context, orgID, keyID uint64, taskID string) bool {
+	if s == nil || s.db == nil || s.db.Error != nil || s.db.DryRun || ctx.Err() != nil {
+		return false
+	}
+	if s.db.Dialector.Name() == "postgres" {
+		// A task reference is permanent. Test existence on the primary for
+		// every continuation, without materializing the adapter record.
+		var free bool
+		row := s.db.Statement.ConnPool.QueryRowContext(ctx, "SELECT "+builtinTaskAvailable, orgID, keyID, extensionReferenceHash(taskID))
+		return row != nil && row.Scan(&free) == nil && free
+	}
 	prior, err := s.activeReference(ctx, orgID, keyID, "task", taskID)
 	return err == nil && prior == nil
 }
