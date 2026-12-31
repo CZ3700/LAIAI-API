@@ -109,6 +109,127 @@ func TestPollDueHint(t *testing.T) {
 	}
 }
 
+// A peer can release a lease and schedule its next retry after the database
+// clock moved back. Model a pre-step cutoff without changing any host clock.
+func TestPollPeerBackoff(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			io.WriteString(w, `{"id":"peer"}`)
+			return
+		}
+		calls.Add(1)
+		io.WriteString(w, `{"status":"running"}`)
+	}))
+	t.Cleanup(up.Close)
+	rig := newMediaRig(t, up.URL, 60)
+	id := submitVideoTask(t, rig.app, rig.key)
+	for _, tc := range []struct {
+		name         string
+		delayAtPage  int
+		delayAtClaim int
+	}{
+		{name: "page", delayAtPage: 30},
+		{name: "claim", delayAtClaim: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mediaSQL(t, rig.db, "UPDATE task_runs SET next_due=now() WHERE task_id=?", id)
+			before, requests := readRun(t, rig.db, id), calls.Load()
+			var probes, pages atomic.Int32
+			const hook = "test:stale_poll_cutoff"
+			const pageSQL = "row_number() OVER (PARTITION BY r.org_id"
+			setDue := func(delay int) {
+				mediaSQL(t, rig.db, "UPDATE task_runs SET next_due=now()+make_interval(secs=>?) WHERE task_id=?", delay, id)
+			}
+			rows := rig.peer.Callback().Row()
+			if err := rows.Before("gorm:row").Register(hook, func(tx *gorm.DB) {
+				q := tx.Statement.SQL.String()
+				const probe = "SELECT statement_timestamp() WHERE EXISTS"
+				if strings.HasPrefix(q, probe) {
+					probes.Add(1)
+					tx.Statement.SQL.Reset()
+					const stale = "SELECT statement_timestamp()+interval '1 minute' WHERE EXISTS"
+					tx.Statement.SQL.WriteString(strings.Replace(q, probe, stale, 1))
+				}
+				if tc.delayAtPage > 0 && strings.Contains(q, pageSQL) {
+					setDue(tc.delayAtPage)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Remove(hook)
+			if err := rows.After("gorm:row").Register(hook+":release", func(tx *gorm.DB) {
+				if strings.Contains(tx.Statement.SQL.String(), pageSQL) {
+					pages.Add(1)
+					// Isolate the two checks. In the page case the task is due
+					// again by claim time, but must not have entered this page.
+					setDue(tc.delayAtClaim)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Remove(hook + ":release")
+			n := rig.other.srv.taskService.PollBoundDue(t.Context())
+			exercised := probes.Load() == 1 && pages.Load() == 1
+			unchanged := before == readRun(t, rig.db, id) && requests == calls.Load()
+			if !exercised || n != 0 || !unchanged {
+				t.Fatalf("stale cutoff: probes=%d pages=%d claimed=%d calls=%d",
+					probes.Load(), pages.Load(), n, calls.Load()-requests)
+			}
+		})
+	}
+}
+
+// A clock step can put a freshly scheduled next_due before the scan's
+// original cutoff. Reproduce that result without changing any system clock.
+func TestPollScanClockStep(t *testing.T) {
+	const jobs = 520 // More than two full pages, including the slow tail.
+	for _, tc := range []struct {
+		name  string
+		early bool
+	}{
+		{name: "regular"},
+		{name: "early", early: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					io.WriteString(w, `{"id":"seed"}`)
+					return
+				}
+				calls.Add(1)
+				io.WriteString(w, `{"status":"running"}`)
+			}))
+			t.Cleanup(up.Close)
+			rig := newMediaRig(t, up.URL, 60)
+			seedBoundPolls(t, rig, jobs)
+			worker := rig.other.srv.taskService
+			poll := worker.PollOnce
+			if tc.early {
+				poll = worker.PollBoundDue
+			}
+			mediaSQL(t, rig.db, `CREATE FUNCTION simulate_clock_step() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF NEW.poll_count=1 THEN NEW.next_due:=now()-interval '1 minute';
+					ELSE NEW.next_due:=now()+interval '1 hour'; END IF;
+					RETURN NEW;
+				END $$`)
+			mediaSQL(t, rig.db, `CREATE TRIGGER clock_step BEFORE UPDATE OF poll_count ON task_runs
+				FOR EACH ROW EXECUTE FUNCTION simulate_clock_step()`)
+			mediaSQL(t, rig.db, "UPDATE task_runs SET next_due=clock_timestamp()")
+			for pass := 1; pass <= 2; pass++ {
+				n := poll(t.Context())
+				var progressed int64
+				err := rig.db.Table("task_runs").Where("poll_count=? AND lease_owner='' AND lease_until IS NULL", pass).Count(&progressed).Error
+				if err != nil || n != jobs || progressed != jobs || calls.Load() != int32(pass*jobs) {
+					t.Fatalf("pass=%d claimed=%d progressed=%d requests=%d error=%v", pass, n, progressed, calls.Load(), err)
+				}
+			}
+		})
+	}
+}
+
 // A row rejected after an upstream poll must not advance its parent,
 // hold back its neighbours, replay an HTTP request or lose an outbox row.
 func TestPollProgressIsolation(t *testing.T) {

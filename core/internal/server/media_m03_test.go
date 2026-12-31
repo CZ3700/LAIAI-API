@@ -127,16 +127,7 @@ func TestM03Leases(t *testing.T) {
 		}))
 		t.Cleanup(up.Close)
 		r := newMediaRig(t, up.URL, 10)
-		id := submitVideoTask(t, r.app, r.key)
-		mediaSQL(t, r.db, `INSERT INTO tasks(task_id,org_id,api_key_id,model,provider,channel_id,credential_id,status,upstream_task_id,workflow_version)
-            SELECT 'simulation-'||n,org_id,api_key_id,model,provider,channel_id,credential_id,'queued','job-'||n,2
-            FROM tasks CROSS JOIN generate_series(1,999)n WHERE task_id=?`, id)
-		mediaSQL(t, r.db, `INSERT INTO task_runs(task_id,org_id,api_key_id,model,action,request_hash,phase,attempt,bind_deadline,deadline,route_enc)
-            SELECT 'simulation-'||n,org_id,api_key_id,model,action,request_hash,'bound',1,bind_deadline,deadline,route_enc
-            FROM task_runs CROSS JOIN generate_series(1,999)n WHERE task_id=?`, id)
-		mediaSQL(t, r.db, `INSERT INTO task_steps(task_id,stage,attempt,dispatch_id,provider,account_scope,operation,channel_id,channel_config_id,credential_id,route_version,confirmation,upstream_id)
-            SELECT 'simulation-'||n,1,1,'dispatch-'||n,provider,account_scope,operation,channel_id,channel_config_id,credential_id,route_version,'accepted','job-'||n
-            FROM task_steps CROSS JOIN generate_series(1,999)n WHERE task_id=?`, id)
+		seedBoundPolls(t, r, 1000)
 		worker := r.other.srv.taskService
 		worker.PollConcurrency = 16
 		mu.Lock()
@@ -182,4 +173,18 @@ func TestM03Leases(t *testing.T) {
 			t.Fatalf("retry after wait=%f error=%v", wait, err)
 		}
 	})
+}
+
+func seedBoundPolls(t *testing.T, r *mediaRig, jobs int) {
+	t.Helper()
+	id := submitVideoTask(t, r.app, r.key)
+	mediaSQL(t, r.db, `INSERT INTO tasks(task_id,org_id,api_key_id,model,provider,channel_id,credential_id,status,upstream_task_id,workflow_version)
+            SELECT 'simulation-'||n,org_id,api_key_id,model,provider,channel_id,credential_id,'queued','job-'||n,2
+            FROM tasks CROSS JOIN generate_series(1,?::int)n WHERE task_id=?`, jobs-1, id)
+	mediaSQL(t, r.db, `INSERT INTO task_runs(task_id,org_id,api_key_id,model,action,request_hash,phase,attempt,bind_deadline,deadline,route_enc)
+            SELECT 'simulation-'||n,org_id,api_key_id,model,action,request_hash,'bound',1,bind_deadline,deadline,route_enc
+            FROM task_runs CROSS JOIN generate_series(1,?::int)n WHERE task_id=?`, jobs-1, id)
+	mediaSQL(t, r.db, `INSERT INTO task_steps(task_id,stage,attempt,dispatch_id,provider,account_scope,operation,channel_id,channel_config_id,credential_id,route_version,confirmation,upstream_id)
+            SELECT 'simulation-'||n,1,1,'dispatch-'||n,provider,account_scope,operation,channel_id,channel_config_id,credential_id,route_version,'accepted','job-'||n
+            FROM task_steps CROSS JOIN generate_series(1,?::int)n WHERE task_id=?`, jobs-1, id)
 }

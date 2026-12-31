@@ -46,7 +46,7 @@ relay-conformance: toolchain-check relay-evidence-test ## 中转基线与内核�
 relay-pg-regressions: toolchain-check ## 用量、迁移与调度竞态回归（仅隔离 PG）
 	@test -n "$$LAIAI_PG_TEST_DSN"
 	python3 -B scripts/relay-conformance/gate.py --pg-regressions --race
-	go test -count=1 -race -tags=sonic,integration -v ./core/internal/server -run '^TestPoll(DueHint|ProgressIsolation|ReferenceOwnership)$$'
+	go test -count=1 -race -tags=sonic,integration -v ./core/internal/server -run '^TestPoll(DueHint|ProgressIsolation|ReferenceOwnership|ScanClockStep|PeerBackoff)$$'
 
 studio-pg-regressions: toolchain-check ## 创作中心、跨实例和网关分流回归（仅隔离 PG）
 	@test -n "$$LAIAI_PG_TEST_DSN"

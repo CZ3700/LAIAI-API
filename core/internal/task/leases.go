@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -82,9 +84,26 @@ func (s *Service) pollsOnly(ctx context.Context) bool {
 	return res.Error == nil && res.RowsAffected == 1 && only
 }
 
+// A wall clock step can move a new next_due behind this scan's fixed cutoff.
+// Only send exclusions when we actually see a previously claimed task.
+// Refill from the database so even a full page of repeats cannot hide the tail.
+func (s *Service) nextPollPage(ctx context.Context, scan pollScan, claimed map[string]struct{}) ([]string, error) {
+	ids, err := s.duePage(ctx, scan, nil)
+	if err != nil || len(claimed) == 0 {
+		return ids, err
+	}
+	for _, id := range ids {
+		if _, seen := claimed[id]; seen {
+			return s.duePage(ctx, scan, slices.Collect(maps.Keys(claimed)))
+		}
+	}
+	return ids, nil
+}
+
 // Carry tenant turns across refills, even with a single slot. These IDs
-// grant no lease. Do not hold a connection while waiting for the provider.
-func (s *Service) duePage(ctx context.Context, scan pollScan) ([]string, error) {
+// grant no lease. A scan cutoff may be in the future after a clock step.
+// Bound it by statement time here (indexable), live time under the lock.
+func (s *Service) duePage(ctx context.Context, scan pollScan, excluded []string) ([]string, error) {
 	var ids []string
 	err := s.DB.WithContext(ctx).Raw(`SELECT r.task_id
             FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
@@ -92,18 +111,19 @@ func (s *Service) duePage(ctx context.Context, scan pollScan) ([]string, error) 
               AND ((r.phase IN ('bound','running','materializing','cancel_pending') AND t.upstream_task_id<>'')
                 OR (r.phase='reserved' AND r.stage=2))
               AND (NOT ? OR `+boundPollPhase+`)
-              AND r.unknown_status_count<? AND r.next_due<=?
+              AND r.task_id <> ALL(COALESCE(?::varchar[], '{}'))
+              AND r.unknown_status_count<? AND r.next_due<=LEAST(?::timestamptz,statement_timestamp())
               AND r.deadline>clock_timestamp()
               AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             ORDER BY row_number() OVER (PARTITION BY r.org_id ORDER BY r.next_due,r.task_id),
                      r.next_due,r.task_id
-            LIMIT ?`, scan.boundOnly, maxUnknownPolls, scan.cutoff, duePageSize).Scan(&ids).Error
+            LIMIT ?`, scan.boundOnly, pollTaskIDs(excluded), maxUnknownPolls, scan.cutoff, duePageSize).Scan(&ids).Error
 	return ids, err
 }
 
 // Preserve a single statement shape as the number of free slots changes.
 // A pgx array stays one bound argument, unlike an IN list expanded by GORM.
-// Inputs are at most one due page. The array never outlives the query.
+// Claim inputs are at most one due page. The array never outlives the query.
 func pollTaskIDs(ids []string) pgtype.Array[string] {
 	return pgtype.Array[string]{
 		Elements: ids,
@@ -189,7 +209,7 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, scan pollSc
         FROM picked WHERE picked.task_id=r.task_id
             AND ((picked.upstream_task_id<>'' AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
-            AND (r.next_due<=$4 OR r.task_id=$5)
+            AND (r.next_due<=LEAST($4::timestamptz,clock_timestamp()) OR r.task_id=$5)
             AND (NOT $7 OR `+boundPollPhase+`)
             AND r.unknown_status_count<$6 AND r.deadline>clock_timestamp()
         RETURNING `+claimedRunColumns+", "+claimedTaskColumns,
@@ -228,6 +248,7 @@ func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
 	}
 	total, busy, pageStart := 0, 0, -1
 	more := scan.taskID == ""
+	claimed := make(map[string]struct{})
 	finished := make(chan struct{}, slots)
 	for ctx.Err() == nil && !s.draining.Load() {
 		if len(page) == 0 {
@@ -237,7 +258,7 @@ func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
 			}
 			pageStart = total
 			var err error
-			page, err = s.duePage(ctx, scan)
+			page, err = s.nextPollPage(ctx, scan, claimed)
 			if err != nil || len(page) == 0 {
 				if err != nil && ctx.Err() == nil {
 					s.Log.Warn("task due scan failed")
@@ -263,6 +284,9 @@ func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
 			reads = &pollReads{}
 		}
 		for i := range rows {
+			if more {
+				claimed[rows[i].TaskID] = struct{}{}
+			}
 			go func() {
 				s.pollLeased(ctx, &rows[i], reads)
 				finished <- struct{}{}
