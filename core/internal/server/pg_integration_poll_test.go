@@ -15,6 +15,70 @@ import (
 	"github.com/laiai/laiai-next/core/internal/relay"
 )
 
+func TestPollDueHint(t *testing.T) {
+	var polls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			io.WriteString(w, `{"id":"hint"}`)
+			return
+		}
+		polls.Add(1)
+		io.WriteString(w, `{"status":"running"}`)
+	}))
+	t.Cleanup(up.Close)
+	rig := newMediaRig(t, up.URL, 60)
+	worker := rig.other.srv.taskService
+	if worker.HasDuePoll(t.Context()) {
+		t.Fatal("no tasks yet")
+	}
+	id := submitVideoTask(t, rig.app, rig.key)
+	for _, tc := range []struct {
+		name        string
+		phase       string
+		wait, lease int
+		expired     bool
+		want        bool
+	}{
+		{name: "future", phase: "bound", wait: 60},
+		{name: "bound", phase: "bound", want: true},
+		{name: "leased", phase: "bound", lease: 60},
+		{name: "stale lease", phase: "running", lease: -1, want: true},
+		{name: "expired", phase: "running", expired: true},
+		{name: "terminal", phase: "terminal"},
+		{name: "running", phase: "running", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mediaSQL(t, rig.db, `UPDATE task_runs SET
+				phase=?, next_due=now()+make_interval(secs=>?), bind_deadline=now()-interval '1 second',
+				lease_until=now()+make_interval(secs=>NULLIF(?::int,0)),
+				deadline=CASE WHEN ? THEN now() ELSE now()+interval '1 hour' END
+				WHERE task_id=?`, tc.phase, tc.wait, tc.lease, tc.expired, id)
+			before := readRun(t, rig.db, id)
+			if got := worker.HasDuePoll(t.Context()); got != tc.want {
+				t.Errorf("hint=%v, want %v", got, tc.want)
+			}
+			if before != readRun(t, rig.db, id) || polls.Load() != 0 {
+				t.Fatal("hint must not claim or poll")
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if worker.HasDuePoll(ctx) {
+		t.Error("canceled probe")
+	}
+	mediaSQL(t, rig.db, `UPDATE task_runs SET phase='bound', lease_until=NULL, deadline=now()+interval '2 hours',
+        next_due=now()+interval '1 hour' WHERE task_id=?`, id)
+	if n := worker.PollOnce(t.Context()); n != 0 || polls.Load() != 0 {
+		t.Fatal("a stale hint bypassed the due check")
+	}
+	mediaSQL(t, rig.db, "UPDATE task_runs SET next_due=now() WHERE task_id=?", id)
+	worker.BeginDrain()
+	if worker.HasDuePoll(t.Context()) {
+		t.Error("draining worker must ignore pending work")
+	}
+}
+
 // A row rejected after an upstream poll must not advance its parent,
 // hold back its neighbours, replay an HTTP request or lose an outbox row.
 func TestPollProgressIsolation(t *testing.T) {

@@ -16,9 +16,11 @@ class PollingAfterIdle(unittest.TestCase):
         test = (idle.ROOT / idle.TEST).read_text()
         patched = idle.patch(loop, test)
         self.assertIn("func runTaskLoop(", patched)
-        self.assertIn("runTaskLoop(runCtx, nil,", patched)
+        self.assertIn("runTaskLoop(runCtx, nil, nil,", patched)
+        active = idle.patch(loop, test, probe=True)
+        self.assertIn("runTaskLoop(runCtx, nil, worker.HasDuePoll,", active)
         self.assertIn('t.Errorf("first-poll p95=', patched)
-        self.assertEqual(1, patched.count("time.NewTicker(time.Second)"))
+        self.assertEqual(1, patched.count("time.NewTicker(interval)"))
         for wrong in (
             test.replace("PollConcurrency = 16", "PollConcurrency = 32"),
             test.replace("latencies[949] > 2*time.Second", "false"),
@@ -26,8 +28,20 @@ class PollingAfterIdle(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 idle.patch(loop, wrong)
-        with self.assertRaises(ValueError):
-            idle.patch(loop.replace("time.NewTicker(time.Second)", "time.NewTicker(0)"), test)
+        for wrong in ("interval := time.Second", "interval /= 4", "probe = taskSvc.HasDuePoll",
+                      "time.NewTicker(interval)", "runTaskLoop(ctx, taskSvc.WakeChan(), probe,"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                idle.patch(loop.replace(wrong, ""), test)
+
+    def test_probe_and_full_scan_observations_are_separate(self):
+        early = dict(self.example, entry_ns=248000000, first_ns=260000000)
+        self.assertTrue(idle.passed([early] * idle.ROUNDS, 0, probe=True))
+        self.assertFalse(idle.passed([early] * idle.ROUNDS, 0))
+        self.assertFalse(idle.passed([self.example] * idle.ROUNDS, 0, probe=True))
+        for k, v in (("p95_ns", 2000000001), ("entry_ns", 160000000), ("advanced", 999),
+                     ("entry_ns", 600000000), ("empty_ns", 0), ("slots", 20)):
+            with self.subTest(k=k):
+                self.assertFalse(idle.passed([dict(early, **{k: v})] * idle.ROUNDS, 0, probe=True))
 
     def test_unobserved_or_incomplete_rounds(self):
         a = self.example

@@ -11,9 +11,13 @@ suite=scripts/relay-conformance/soak
 out=$(mktemp -d)
 python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/idle.json"
 python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/idle-race.json" --race
+python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/probe.json" --probe
+python3 -I -B "$suite/idle.py" --pg-bin "$PG_BIN" --candidate "$CANDIDATE" --out "$out/probe-race.json" --race --probe
 ```
 
-先把任务推迟，工作进程空扫后立刻令 1,000 件任务同时到期。关闭唤醒，保持 16 个执行槽，从发起到期更新前开始计时，直到本地模拟上游第一次收到各任务的查询。记录空扫、下一轮入口、首个、P95 及最晚 HTTP 时延。四轮各自验收，普通构建与竞态检测分开。空扫占用过久导致实际等待不足 950 毫秒时判为观测不足。跳过、缺轮、未全部推进、等待不足和超时都会非零退出。原有直接触发测试和 24 小时长稳各自独立判定。
+先把任务推迟，工作进程空扫后立刻令 1,000 件任务同时到期。关闭唤醒，保持 16 个执行槽，从发起到期更新前开始计时，直到本地模拟上游第一次收到各任务的查询。记录空扫、下一轮入口、首个、P95 及最晚 HTTP 时延。四轮各自验收，普通构建与竞态检测分开。跳过、缺轮、未全部推进、等待不足和超时都会非零退出。原有直接触发测试和 24 小时长稳各自独立判定。
+
+默认禁用提前探测，保留原一秒兜底场景，实际等待不足 950 毫秒判为观测不足。加 `--probe` 时传入生产 PostgreSQL 的 `HasDuePoll`，要求等满第一个四分之一秒节拍，实际等待至少 200 毫秒，且必须在第二个节拍前进入本轮。两种场景都从空扫结束计到首次 HTTP，P95 上限均为 2 秒。报告按 `probe` 和 `race` 分开记录。
 
 ## 执行
 

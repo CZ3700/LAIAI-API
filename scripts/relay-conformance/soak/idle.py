@@ -1,4 +1,4 @@
-"""Exercise the real one-second worker loop after an empty scan, with no wake channel."""
+"""Exercise the real PostgreSQL worker or its one-second fallback, without wake-ups."""
 
 import argparse
 from contextlib import ExitStack
@@ -39,7 +39,7 @@ IDLE = """		worker.PollConcurrency = 16
 		var steps int
 		var waited, empty time.Duration
 		began := time.Now()
-		runTaskLoop(runCtx, nil, func(ctx context.Context) {
+		runTaskLoop(runCtx, nil, HINT, func(ctx context.Context) {
 			steps++
 			switch steps {
 			case 1:
@@ -67,7 +67,7 @@ TELEMETRY = r'''t.Logf(`IDLE_SAMPLE {"entry_ns":%d,"empty_ns":%d,"count":%d,"adv
 			waited, empty, len(times), n, worker.PollConcurrency, latencies[0], latencies[949], latencies[999])'''
 
 
-def patch(main, test):
+def patch(main, test, probe=False):
     def one(s, before, after):
         require(s.count(before) == 1, "review M03 fixture before running")
         return s.replace(before, after)
@@ -76,13 +76,15 @@ def patch(main, test):
     require(main.count(prefix) == 1, "missing or duplicate worker loop")
     start = main.index(prefix)
     loop = main[start:main.index("\n}\n", start) + 3]
-    require(all(x in loop for x in ("time.NewTicker(time.Second)", "case <-wake:", "step(ctx)")),
+    require("probe = taskSvc.HasDuePoll" in main and "runTaskLoop(ctx, taskSvc.WakeChan(), probe," in main
+            and all(x in loop for x in ("interval := time.Second", "interval /= 4", "time.NewTicker(interval)",
+                                        "case <-wake:", "probe(ctx)", "step(ctx)")),
             "worker scheduling changed")
     require(all(x in test for x in ('t.Run("1000 without wakeups"', "latencies[949] > 2*time.Second",
                                     "n != 1000", "len(times) != 1000")), "fixture obligations changed")
     test = one(test, "import (\n", 'import (\n\t"context"\n')
     test = one(test, "func TestM03Leases(", "func " + NAME + "(")
-    test = one(test, DIRECT, IDLE)
+    test = one(test, DIRECT, IDLE.replace("HINT", "worker.HasDuePoll" if probe else "nil"))
     test = one(test, "slices.Sort(latencies)", "slices.Sort(latencies)\n\t\t" + TELEMETRY)
     return test + "\n" + loop
 
@@ -93,23 +95,26 @@ def rows(events):
             and MARK in event.get("Output", "")]
 
 
-def passed(samples, code):
+def passed(samples, code, probe=False):
     keys = set("entry_ns empty_ns count advanced slots first_ns p95_ns max_ns".split())
+    interval = NS // 4 if probe else NS
     return code == 0 and len(samples) == ROUNDS and all(
         isinstance(s, dict) and s.keys() == keys
         and all(type(v) is int and v >= 0 for v in s.values())
         and s["count"] == s["advanced"] == 1000 and s["slots"] == 16
-        and s["entry_ns"] >= 950_000_000 and s["entry_ns"] + s["empty_ns"] >= 999_000_000
+        and s["entry_ns"] >= interval - 50_000_000
+        and s["entry_ns"] + s["empty_ns"] >= interval - 1_000_000
+        and (not probe or s["entry_ns"] + s["empty_ns"] < 2 * interval)
         and s["entry_ns"] <= s["first_ns"] <= s["p95_ns"] <= s["max_ns"]
         and s["p95_ns"] <= 2 * NS for s in samples)
 
 
-def measure(candidate, pg_bin, race):
+def measure(candidate, pg_bin, race, probe):
     rev = revision(candidate, "candidate")
     go = run("go", "version", cwd=candidate)
     pg = run(pg_bin / "postgres", "--version")
     require(go.startswith("go version go1.26.10 ") and "PostgreSQL) 16." in pg, "need Go 1.26.10 and PostgreSQL 16")
-    data = patch((candidate / LOOP).read_text(), (candidate / TEST).read_text()).encode()
+    data = patch((candidate / LOOP).read_text(), (candidate / TEST).read_text(), probe=probe).encode()
     with tempfile.TemporaryDirectory(prefix="idle-", dir="/tmp") as name, ExitStack() as stack:
         root = Path(name).resolve()
         spawn_pg(root, pg_bin, stack)
@@ -128,10 +133,10 @@ def measure(candidate, pg_bin, race):
     completions = [e["Action"] for e in events
                    if e.get("Test") == LEAF and e.get("Action") in ("pass", "skip", "fail")]
     require(revision(candidate, "candidate") == rev, "candidate changed during trial")
-    return dict(commit=rev, go=go, pg=pg, race=race, rounds=ROUNDS, exit=proc.returncode,
+    return dict(commit=rev, go=go, pg=pg, race=race, probe=probe, rounds=ROUNDS, exit=proc.returncode,
                 samples=samples, results=completions, overlay=sha256(data).hexdigest(),
                 runner=sha256(Path(__file__).read_bytes()).hexdigest(),
-                passed=passed(samples, proc.returncode) and completions == ["pass"] * ROUNDS)
+                passed=passed(samples, proc.returncode, probe=probe) and completions == ["pass"] * ROUNDS)
 
 
 def main():
@@ -139,10 +144,12 @@ def main():
     p.add_argument("--candidate", type=Path, default=ROOT)
     p.add_argument("--pg-bin", type=Path, required=True)
     p.add_argument("--race", action="store_true")
+    p.add_argument("--probe", action="store_true",
+                   help="use the PostgreSQL due hint, otherwise exercise the full one-second fallback")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     require(not a.out.exists() and a.out.parent.is_dir(), "use a fresh output path")
-    report = measure(a.candidate.resolve(), a.pg_bin.resolve(), a.race)
+    report = measure(a.candidate.resolve(), a.pg_bin.resolve(), a.race, a.probe)
     with a.out.open("x") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

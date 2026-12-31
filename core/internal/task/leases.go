@@ -24,6 +24,29 @@ func (s *Service) leaseDuration() time.Duration {
 
 const duePageSize = 256
 
+// HasDuePoll checks the partial idx_task_due index between regular scans.
+// This is only a hint. PollOnce still handles maintenance, fairness, deadlines
+// and lease ownership. Unavailable hints fall back to the one-second scan.
+func (s *Service) HasDuePoll(ctx context.Context) bool {
+	if ctx.Err() != nil || s.draining.Load() {
+		return false
+	}
+	if s.DB == nil || s.DB.Dialector.Name() != "postgres" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	var due bool
+	res := s.DB.WithContext(ctx).Raw(`SELECT EXISTS (
+		SELECT 1 FROM task_runs
+		WHERE phase <> 'terminal' AND next_due <= statement_timestamp()
+		  AND (phase IN ('bound','running','materializing','cancel_pending') OR (stage=2 AND phase='reserved'))
+		  AND unknown_status_count < ? AND deadline > statement_timestamp()
+		  AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+	)`, maxUnknownPolls).Scan(&due)
+	return res.Error == nil && res.RowsAffected == 1 && due
+}
+
 // pollsOnly is a conservative hint for this scan, never a claim. Any
 // active legacy task, non-poll phase, elapsed deadline, old window or
 // expiring replay key requires the full maintenance path. Let the next

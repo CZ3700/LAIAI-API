@@ -217,7 +217,11 @@ func runCore(log *slog.Logger) (code int) {
 		}
 		isPG := db.Dialector.Name() == "postgres"
 		jobs.goRun(func(ctx context.Context) {
-			runTaskLoop(ctx, taskSvc.WakeChan(), func(ctx context.Context) {
+			var probe func(context.Context) bool
+			if isPG {
+				probe = taskSvc.HasDuePoll
+			}
+			runTaskLoop(ctx, taskSvc.WakeChan(), probe, func(ctx context.Context) {
 				if ctx.Err() == nil && (isPG || leaderLease.IsLeader()) {
 					taskSvc.PollOnce(requestCtx)
 				}
@@ -225,7 +229,7 @@ func runCore(log *slog.Logger) (code int) {
 		})
 		if isPG {
 			jobs.goRun(func(ctx context.Context) {
-				runTaskLoop(ctx, nil, func(ctx context.Context) {
+				runTaskLoop(ctx, nil, nil, func(ctx context.Context) {
 					if ctx.Err() == nil {
 						taskSvc.DeliverOnce(requestCtx, 32)
 					}
@@ -494,17 +498,38 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 	}
 }
 
-// Wake-ups are optional. A fixed idle scan always recovers due jobs.
-func runTaskLoop(ctx context.Context, wake <-chan struct{}, step func(context.Context)) {
-	ticker := time.NewTicker(time.Second)
+// Wake-ups are local to the process. Between full scans, a PostgreSQL worker
+// can notice jobs submitted by other processes with an indexed read. Missed
+// ticks coalesce, so scans never overlap and probes never delay the next sweep
+// by restarting its clock.
+func runTaskLoop(
+	ctx context.Context,
+	wake <-chan struct{},
+	probe func(context.Context) bool,
+	step func(context.Context),
+) {
+	interval := time.Second
+	if probe != nil {
+		interval /= 4
+	}
+	start := time.Now()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var lastSweep time.Duration
+	force := true
 	for ctx.Err() == nil {
-		step(ctx)
+		window := time.Since(start).Truncate(time.Second)
+		if force || probe == nil || window != lastSweep || probe(ctx) {
+			lastSweep = window
+			step(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
+			force = true
 		case <-ticker.C:
+			force = false
 		}
 	}
 }
