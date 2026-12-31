@@ -39,7 +39,7 @@ IDLE = """		worker.PollConcurrency = 16
 		var steps int
 		var waited, empty time.Duration
 		began := time.Now()
-		runTaskLoop(runCtx, nil, HINT, func(ctx context.Context) {
+		step := func(ctx context.Context, poll func(context.Context) int) {
 			steps++
 			switch steps {
 			case 1:
@@ -55,12 +55,14 @@ IDLE = """		worker.PollConcurrency = 16
 				mediaSQL(t, r.db, "UPDATE task_runs SET next_due=clock_timestamp()")
 			case 2:
 				waited = time.Since(start)
-				worker.PollOnce(ctx)
+				if count := poll(ctx); count != 1000 { t.Fatalf("claimed %d/1000", count) }
 				stop()
 			default:
 				t.Fatal("additional scan")
 			}
-		})
+		}
+		HINT
+		runTaskLoop(runCtx, nil, early, func(ctx context.Context) { step(ctx, worker.PollOnce) })
 		if steps != 2 { t.Fatalf("steps=%d", steps) }"""
 
 TELEMETRY = r'''t.Logf(`IDLE_SAMPLE {"entry_ns":%d,"empty_ns":%d,"count":%d,"advanced":%d,"slots":%d,"first_ns":%d,"p95_ns":%d,"max_ns":%d}`,
@@ -76,15 +78,17 @@ def patch(main, test, probe=False):
     require(main.count(prefix) == 1, "missing or duplicate worker loop")
     start = main.index(prefix)
     loop = main[start:main.index("\n}\n", start) + 3]
-    require("probe = taskSvc.HasDuePoll" in main and "runTaskLoop(ctx, taskSvc.WakeChan(), probe," in main
+    require("taskSvc.PollBoundDue(requestCtx)" in main and "runTaskLoop(ctx, taskSvc.WakeChan(), early," in main
             and all(x in loop for x in ("interval := time.Second", "interval /= 4", "time.NewTicker(interval)",
-                                        "case <-wake:", "probe(ctx)", "step(ctx)")),
+                                        "case <-wake:", "early(ctx)", "step(ctx)")),
             "worker scheduling changed")
     require(all(x in test for x in ('t.Run("1000 without wakeups"', "latencies[949] > 2*time.Second",
-                                    "n != 1000", "len(times) != 1000")), "fixture obligations changed")
+                                    "n != 1000", "len(times) != 1000", "poll_count=1", "attempts != 1000")), "fixture obligations changed")
     test = one(test, "import (\n", 'import (\n\t"context"\n')
     test = one(test, "func TestM03Leases(", "func " + NAME + "(")
-    test = one(test, DIRECT, IDLE.replace("HINT", "worker.HasDuePoll" if probe else "nil"))
+    early = ("early := func(ctx context.Context) { step(ctx, worker.PollBoundDue) }"
+             if probe else "var early func(context.Context)")
+    test = one(test, DIRECT, IDLE.replace("HINT", early))
     test = one(test, "slices.Sort(latencies)", "slices.Sort(latencies)\n\t\t" + TELEMETRY)
     return test + "\n" + loop
 
@@ -145,7 +149,7 @@ def main():
     p.add_argument("--pg-bin", type=Path, required=True)
     p.add_argument("--race", action="store_true")
     p.add_argument("--probe", action="store_true",
-                   help="use the PostgreSQL due hint, otherwise exercise the full one-second fallback")
+                   help="use the PostgreSQL early bound poll, otherwise exercise the full one-second fallback")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     require(not a.out.exists() and a.out.parent.is_dir(), "use a fresh output path")

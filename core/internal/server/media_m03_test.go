@@ -111,12 +111,14 @@ func TestM03Leases(t *testing.T) {
 		var mu sync.Mutex
 		var start time.Time
 		times := map[string]time.Duration{}
+		var attempts int
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.Method == "POST" {
 				io.WriteString(w, `{"id":"seed"}`)
 				return
 			}
 			mu.Lock()
+			attempts++
 			if _, ok := times[req.URL.Path]; !ok {
 				times[req.URL.Path] = time.Since(start)
 			}
@@ -143,13 +145,13 @@ func TestM03Leases(t *testing.T) {
 		mediaSQL(t, r.db, "UPDATE task_runs SET next_due=clock_timestamp()")
 		worker.PollOnce(t.Context())
 		var n int64
-		if err := r.db.Table("task_runs").Where("phase='running' AND poll_count>=1").Count(&n).Error; err != nil || n != 1000 {
+		if err := r.db.Table("task_runs").Where("phase='running' AND poll_count=1").Count(&n).Error; err != nil || n != 1000 {
 			t.Fatalf("due scans progressed %d/1000 err=%v", n, err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(times) != 1000 {
-			t.Fatalf("observed %d first polls", len(times))
+		if len(times) != 1000 || attempts != 1000 {
+			t.Fatalf("observed %d first polls in %d requests", len(times), attempts)
 		}
 		latencies := make([]time.Duration, 0, len(times))
 		for _, v := range times {

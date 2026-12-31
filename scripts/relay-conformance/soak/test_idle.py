@@ -16,20 +16,25 @@ class PollingAfterIdle(unittest.TestCase):
         test = (idle.ROOT / idle.TEST).read_text()
         patched = idle.patch(loop, test)
         self.assertIn("func runTaskLoop(", patched)
-        self.assertIn("runTaskLoop(runCtx, nil, nil,", patched)
+        self.assertIn("var early func(context.Context)", patched)
+        self.assertNotIn("worker.PollBoundDue", patched)
+        self.assertIn("runTaskLoop(runCtx, nil, early,", patched)
         active = idle.patch(loop, test, probe=True)
-        self.assertIn("runTaskLoop(runCtx, nil, worker.HasDuePoll,", active)
+        self.assertIn("step(ctx, worker.PollBoundDue)", active)
+        self.assertIn("runTaskLoop(runCtx, nil, early,", active)
         self.assertIn('t.Errorf("first-poll p95=', patched)
         self.assertEqual(1, patched.count("time.NewTicker(interval)"))
         for wrong in (
             test.replace("PollConcurrency = 16", "PollConcurrency = 32"),
             test.replace("latencies[949] > 2*time.Second", "false"),
             test.replace("1000 without wakeups", "1000"),
+            test.replace("attempts != 1000", "false"),
+            test.replace("poll_count=1", "poll_count>=1"),
         ):
             with self.assertRaises(ValueError):
                 idle.patch(loop, wrong)
-        for wrong in ("interval := time.Second", "interval /= 4", "probe = taskSvc.HasDuePoll",
-                      "time.NewTicker(interval)", "runTaskLoop(ctx, taskSvc.WakeChan(), probe,"):
+        for wrong in ("interval := time.Second", "interval /= 4", "taskSvc.PollBoundDue(requestCtx)",
+                      "time.NewTicker(interval)", "runTaskLoop(ctx, taskSvc.WakeChan(), early,", "early(ctx)"):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 idle.patch(loop.replace(wrong, ""), test)
 

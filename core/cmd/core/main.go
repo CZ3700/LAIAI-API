@@ -217,11 +217,15 @@ func runCore(log *slog.Logger) (code int) {
 		}
 		isPG := db.Dialector.Name() == "postgres"
 		jobs.goRun(func(ctx context.Context) {
-			var probe func(context.Context) bool
+			var early func(context.Context)
 			if isPG {
-				probe = taskSvc.HasDuePoll
+				early = func(ctx context.Context) {
+					if ctx.Err() == nil {
+						taskSvc.PollBoundDue(requestCtx)
+					}
+				}
 			}
-			runTaskLoop(ctx, taskSvc.WakeChan(), probe, func(ctx context.Context) {
+			runTaskLoop(ctx, taskSvc.WakeChan(), early, func(ctx context.Context) {
 				if ctx.Err() == nil && (isPG || leaderLease.IsLeader()) {
 					taskSvc.PollOnce(requestCtx)
 				}
@@ -505,11 +509,11 @@ func runHourlyMaintenance(ctx context.Context, db *gorm.DB, apiSrv *server.Serve
 func runTaskLoop(
 	ctx context.Context,
 	wake <-chan struct{},
-	probe func(context.Context) bool,
+	early func(context.Context),
 	step func(context.Context),
 ) {
 	interval := time.Second
-	if probe != nil {
+	if early != nil {
 		interval /= 4
 	}
 	start := time.Now()
@@ -519,9 +523,11 @@ func runTaskLoop(
 	force := true
 	for ctx.Err() == nil {
 		window := time.Since(start).Truncate(time.Second)
-		if force || probe == nil || window != lastSweep || probe(ctx) {
+		if force || early == nil || window != lastSweep {
 			lastSweep = window
 			step(ctx)
+		} else {
+			early(ctx)
 		}
 		select {
 		case <-ctx.Done():

@@ -24,27 +24,39 @@ func (s *Service) leaseDuration() time.Duration {
 
 const duePageSize = 256
 
-// HasDuePoll checks the partial idx_task_due index between regular scans.
-// This is only a hint. PollOnce still handles maintenance, fairness, deadlines
-// and lease ownership. Unavailable hints fall back to the one-second scan.
-func (s *Service) HasDuePoll(ctx context.Context) bool {
+type pollScan struct {
+	cutoff    time.Time
+	taskID    string
+	boundOnly bool
+}
+
+const boundPollPhase = "r.phase IN ('bound','running','materializing')"
+
+// PollBoundDue only advances already-bound jobs between regular scans.
+// Recovery, cancellations, staged submissions and cleanup stay on PollOnce.
+// The indexed probe fixes a cutoff but grants no lease. Recheck the phase
+// both on the tenant page and under the claim lock.
+func (s *Service) PollBoundDue(ctx context.Context) int {
 	if ctx.Err() != nil || s.draining.Load() {
-		return false
+		return 0
 	}
 	if s.DB == nil || s.DB.Dialector.Name() != "postgres" {
-		return false
+		return 0
 	}
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer cancel()
-	var due bool
-	res := s.DB.WithContext(ctx).Raw(`SELECT EXISTS (
-		SELECT 1 FROM task_runs
-		WHERE phase <> 'terminal' AND next_due <= statement_timestamp()
-		  AND (phase IN ('bound','running','materializing','cancel_pending') OR (stage=2 AND phase='reserved'))
-		  AND unknown_status_count < ? AND deadline > statement_timestamp()
-		  AND (lease_until IS NULL OR lease_until <= statement_timestamp())
-	)`, maxUnknownPolls).Scan(&due)
-	return res.Error == nil && res.RowsAffected == 1 && due
+	probe, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	var cutoff time.Time
+	res := s.DB.WithContext(probe).Raw(`SELECT statement_timestamp() WHERE EXISTS (
+		SELECT 1 FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
+		WHERE r.phase <> 'terminal' AND `+boundPollPhase+`
+		  AND r.next_due <= statement_timestamp() AND r.deadline > statement_timestamp()
+		  AND r.unknown_status_count < ? AND (r.lease_until IS NULL OR r.lease_until <= statement_timestamp())
+		  AND t.workflow_version=2 AND t.status IN ('queued','running') AND t.upstream_task_id<>''
+	)`, maxUnknownPolls).Scan(&cutoff)
+	cancel()
+	if res.Error != nil || res.RowsAffected != 1 || cutoff.IsZero() {
+		return 0
+	}
+	return s.scanDue(ctx, pollScan{cutoff: cutoff, boundOnly: true})
 }
 
 // pollsOnly is a conservative hint for this scan, never a claim. Any
@@ -72,19 +84,20 @@ func (s *Service) pollsOnly(ctx context.Context) bool {
 
 // Carry tenant turns across refills, even with a single slot. These IDs
 // grant no lease. Do not hold a connection while waiting for the provider.
-func (s *Service) duePage(ctx context.Context, cutoff time.Time) ([]string, error) {
+func (s *Service) duePage(ctx context.Context, scan pollScan) ([]string, error) {
 	var ids []string
 	err := s.DB.WithContext(ctx).Raw(`SELECT r.task_id
             FROM task_runs r JOIN tasks t ON t.task_id=r.task_id
             WHERE t.workflow_version=2 AND t.status IN ('queued','running')
               AND ((r.phase IN ('bound','running','materializing','cancel_pending') AND t.upstream_task_id<>'')
                 OR (r.phase='reserved' AND r.stage=2))
+              AND (NOT ? OR `+boundPollPhase+`)
               AND r.unknown_status_count<? AND r.next_due<=?
               AND r.deadline>clock_timestamp()
               AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             ORDER BY row_number() OVER (PARTITION BY r.org_id ORDER BY r.next_due,r.task_id),
                      r.next_due,r.task_id
-            LIMIT ?`, maxUnknownPolls, cutoff, duePageSize).Scan(&ids).Error
+            LIMIT ?`, scan.boundOnly, maxUnknownPolls, scan.cutoff, duePageSize).Scan(&ids).Error
 	return ids, err
 }
 
@@ -159,7 +172,7 @@ func readClaimedTasks(rows *sql.Rows, limit int) ([]Task, error) {
 // Lock the parent and its run without waiting. A renewal might hold only
 // the run, in which case a free sibling must still proceed. Recheck live
 // eligibility on UPDATE, since a due page conveys no ownership.
-func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time.Time, taskID string) ([]Task, error) {
+func (s *Service) claimDue(ctx context.Context, candidates []string, scan pollScan) ([]Task, error) {
 	if len(candidates) == 0 || s.draining.Load() || s.DB.DryRun {
 		return nil, nil
 	}
@@ -177,10 +190,11 @@ func (s *Service) claimDue(ctx context.Context, candidates []string, cutoff time
             AND ((picked.upstream_task_id<>'' AND r.phase IN ('bound','running','materializing','cancel_pending')) OR (r.stage=2 AND r.phase='reserved'))
             AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
             AND (r.next_due<=$4 OR r.task_id=$5)
+            AND (NOT $7 OR `+boundPollPhase+`)
             AND r.unknown_status_count<$6 AND r.deadline>clock_timestamp()
         RETURNING `+claimedRunColumns+", "+claimedTaskColumns,
 			pollTaskIDs(candidates), randHex(16), s.leaseDuration().Milliseconds(),
-			cutoff, taskID, maxUnknownPolls,
+			scan.cutoff, scan.taskID, maxUnknownPolls, scan.boundOnly,
 		)
 		if err != nil {
 			return err
@@ -199,17 +213,21 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 	if err := s.DB.WithContext(ctx).Raw("SELECT clock_timestamp()").Scan(&cutoff).Error; err != nil {
 		return 0
 	}
+	return s.scanDue(ctx, pollScan{cutoff: cutoff, taskID: id})
+}
+
+func (s *Service) scanDue(ctx context.Context, scan pollScan) int {
 	slots := s.PollConcurrency
 	if slots <= 0 {
 		slots = 16
 	}
 	var page []string
-	if id != "" {
+	if scan.taskID != "" {
 		slots = 1
-		page = []string{id}
+		page = []string{scan.taskID}
 	}
 	total, busy, pageStart := 0, 0, -1
-	more := id == ""
+	more := scan.taskID == ""
 	finished := make(chan struct{}, slots)
 	for ctx.Err() == nil && !s.draining.Load() {
 		if len(page) == 0 {
@@ -219,7 +237,7 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 			}
 			pageStart = total
 			var err error
-			page, err = s.duePage(ctx, cutoff)
+			page, err = s.duePage(ctx, scan)
 			if err != nil || len(page) == 0 {
 				if err != nil && ctx.Err() == nil {
 					s.Log.Warn("task due scan failed")
@@ -230,7 +248,7 @@ func (s *Service) pollDue(ctx context.Context, id string) int {
 		}
 		busy = waitForPollSlots(finished, busy)
 		n := min(slots-busy, len(page))
-		rows, err := s.claimDue(ctx, page[:n], cutoff, id)
+		rows, err := s.claimDue(ctx, page[:n], scan)
 		page = page[n:]
 		if err != nil {
 			if ctx.Err() == nil {

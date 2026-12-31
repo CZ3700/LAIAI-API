@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/laiai/laiai-next/core/internal/relay"
+	"gorm.io/gorm"
 )
 
 func TestPollDueHint(t *testing.T) {
@@ -28,22 +30,25 @@ func TestPollDueHint(t *testing.T) {
 	t.Cleanup(up.Close)
 	rig := newMediaRig(t, up.URL, 60)
 	worker := rig.other.srv.taskService
-	if worker.HasDuePoll(t.Context()) {
+	if worker.PollBoundDue(t.Context()) != 0 {
 		t.Fatal("no tasks yet")
 	}
 	id := submitVideoTask(t, rig.app, rig.key)
 	for _, tc := range []struct {
-		name        string
-		phase       string
-		wait, lease int
-		expired     bool
-		want        bool
+		name             string
+		phase            string
+		wait, lease      int
+		expired, unbound bool
+		want             bool
 	}{
 		{name: "future", phase: "bound", wait: 60},
 		{name: "bound", phase: "bound", want: true},
 		{name: "leased", phase: "bound", lease: 60},
 		{name: "stale lease", phase: "running", lease: -1, want: true},
 		{name: "expired", phase: "running", expired: true},
+		{name: "awaiting cancellation", phase: "cancel_pending", unbound: true},
+		{name: "bound cancellation", phase: "cancel_pending"},
+		{name: "without reference", phase: "bound", unbound: true},
 		{name: "terminal", phase: "terminal"},
 		{name: "running", phase: "running", want: true},
 	} {
@@ -53,28 +58,53 @@ func TestPollDueHint(t *testing.T) {
 				lease_until=now()+make_interval(secs=>NULLIF(?::int,0)),
 				deadline=CASE WHEN ? THEN now() ELSE now()+interval '1 hour' END
 				WHERE task_id=?`, tc.phase, tc.wait, tc.lease, tc.expired, id)
-			before := readRun(t, rig.db, id)
-			if got := worker.HasDuePoll(t.Context()); got != tc.want {
-				t.Errorf("hint=%v, want %v", got, tc.want)
+			if tc.unbound {
+				mediaSQL(t, rig.db, "UPDATE tasks SET upstream_task_id='' WHERE task_id=?", id)
+				defer mediaSQL(t, rig.db, "UPDATE tasks SET upstream_task_id='hint' WHERE task_id=?", id)
 			}
-			if before != readRun(t, rig.db, id) || polls.Load() != 0 {
-				t.Fatal("hint must not claim or poll")
+			before, calls := readRun(t, rig.db, id), polls.Load()
+			got := worker.PollBoundDue(t.Context())
+			after := readRun(t, rig.db, id)
+			if tc.want {
+				if got != 1 || polls.Load() != calls+1 || after.PollCount != before.PollCount+1 {
+					t.Fatalf("bound poll: claimed=%d requests=%d progress=%d", got, polls.Load()-calls, after.PollCount-before.PollCount)
+				}
+			} else if got != 0 || before != after || polls.Load() != calls {
+				t.Fatal("early pass must leave ineligible work alone")
 			}
 		})
 	}
+	mediaSQL(t, rig.db, "UPDATE task_runs SET phase='bound', lease_until=NULL, next_due=now(), deadline=now()+interval '2 hours' WHERE task_id=?", id)
+	t.Run("phase changes before claim", func(t *testing.T) {
+		const name = "test:cancel_before_bound_claim"
+		var pages, sweeps atomic.Int32
+		if err := rig.peer.Callback().Row().After("gorm:row").Register(name, func(tx *gorm.DB) {
+			q := tx.Statement.SQL.String()
+			if strings.Contains(q, "media_timeout_candidates") {
+				sweeps.Add(1)
+			}
+			if strings.Contains(q, "row_number() OVER (PARTITION BY r.org_id") && pages.Add(1) == 1 {
+				mediaSQL(t, rig.db, "UPDATE task_runs SET phase='cancel_pending' WHERE task_id=?", id)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer rig.peer.Callback().Row().Remove(name)
+		before, calls := readRun(t, rig.db, id), polls.Load()
+		before.Phase = "cancel_pending"
+		if n := worker.PollBoundDue(t.Context()); n != 0 || pages.Load() != 1 || sweeps.Load() != 0 || before != readRun(t, rig.db, id) || polls.Load() != calls {
+			t.Fatalf("phase change: claimed=%d pages=%d sweeps=%d requests=%d", n, pages.Load(), sweeps.Load(), polls.Load()-calls)
+		}
+	})
+	mediaSQL(t, rig.db, "UPDATE task_runs SET phase='bound', next_due=now() WHERE task_id=?", id)
+	before, calls := readRun(t, rig.db, id), polls.Load()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if worker.HasDuePoll(ctx) {
+	if worker.PollBoundDue(ctx) != 0 || before != readRun(t, rig.db, id) || polls.Load() != calls {
 		t.Error("canceled probe")
 	}
-	mediaSQL(t, rig.db, `UPDATE task_runs SET phase='bound', lease_until=NULL, deadline=now()+interval '2 hours',
-        next_due=now()+interval '1 hour' WHERE task_id=?`, id)
-	if n := worker.PollOnce(t.Context()); n != 0 || polls.Load() != 0 {
-		t.Fatal("a stale hint bypassed the due check")
-	}
-	mediaSQL(t, rig.db, "UPDATE task_runs SET next_due=now() WHERE task_id=?", id)
 	worker.BeginDrain()
-	if worker.HasDuePoll(t.Context()) {
+	if worker.PollBoundDue(t.Context()) != 0 || before != readRun(t, rig.db, id) || polls.Load() != calls {
 		t.Error("draining worker must ignore pending work")
 	}
 }

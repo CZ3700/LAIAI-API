@@ -20,14 +20,13 @@ func TestTaskLoopFirstPollAfterIdle(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		var scans int
-		probe := func(context.Context) bool { return true }
-		runTaskLoop(ctx, nil, probe, func(context.Context) {
+		runTaskLoop(ctx, nil, func(context.Context) { cancel() }, func(context.Context) {
 			scans++
-			if scans == 2 {
-				cancel()
+			if scans > 1 {
+				t.Fatal("missed early poll")
 			}
 		})
-		if delay := time.Since(start); delay != 250*time.Millisecond {
+		if delay := time.Since(start); scans != 1 || delay != 250*time.Millisecond {
 			t.Fatalf("newly due job waited %v for the worker after the empty scan", delay)
 		}
 	})
@@ -50,12 +49,9 @@ func TestTaskLoopMaintenanceAndWake(t *testing.T) {
 				wake := make(chan struct{}, 1)
 				start := time.Now()
 				var probes int
-				var hint func(context.Context) bool
+				var hint func(context.Context)
 				if tc.probe {
-					hint = func(context.Context) bool {
-						probes++
-						return false
-					}
+					hint = func(context.Context) { probes++ }
 				}
 				time.AfterFunc(425*time.Millisecond, func() { wake <- struct{}{} })
 				want := []time.Duration{0, 425 * time.Millisecond, time.Second, 2 * time.Second}
@@ -84,7 +80,7 @@ func TestTaskLoopSlowScanStillSweeps(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		var scans int
-		probe := func(context.Context) bool { return false }
+		probe := func(context.Context) { t.Fatal("missed maintenance deadline") }
 		runTaskLoop(ctx, nil, probe, func(context.Context) {
 			scans++
 			if scans == 1 {
@@ -95,6 +91,26 @@ func TestTaskLoopSlowScanStillSweeps(t *testing.T) {
 		})
 		if scans != 2 || time.Since(start) != 1400*time.Millisecond {
 			t.Fatalf("missed sweep after a slow pass: %d at %v", scans, time.Since(start))
+		}
+	})
+}
+
+func TestTaskLoopBusyMaintenanceCadence(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		var full, early int
+		probe := func(context.Context) { early++ }
+		runTaskLoop(ctx, nil, probe, func(context.Context) {
+			full++
+			if time.Since(start) >= 2*time.Second {
+				cancel()
+			}
+		})
+		if full != 3 || early != 6 {
+			t.Fatalf("over two seconds with work every tick: full=%d early=%d", full, early)
 		}
 	})
 }
