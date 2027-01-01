@@ -21,7 +21,7 @@
   "model_api": "API 接入",
   "clear_option": "取消选择",
   "model_desc": "模型简介",
-  "no_desc": "该模型暂无详细描述信息。作为行业领先的 AI 模型，它能够提供高质量的生成结果。",
+  "no_desc": "该模型暂无详细描述信息。",
   "about_model": "关于模型",
   "model_online_desc1": "该模型目前已在全平台上线。您可以直接在 API 调用或 ",
   "model_online_desc2": " 中使用。如果您有大规模调用需求，请联系客服获取专属优惠。",

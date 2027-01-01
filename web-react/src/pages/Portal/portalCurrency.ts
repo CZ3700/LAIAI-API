@@ -1,5 +1,4 @@
 import { createContext } from 'react';
-import { currencyFormatter } from '../Console/displayCurrency';
+import { catalogueSymbol } from '../../utils/catalogueCurrency';
 
-// Share one profile subscription across search, the provider menu and all rows.
-export const PortalCurrency = createContext(currencyFormatter('USD', null));
+export const PortalCurrency = createContext(catalogueSymbol());

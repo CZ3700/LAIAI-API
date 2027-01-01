@@ -5,13 +5,10 @@ type BaseQuote =
   | { unit: 'tokens'; input: string | null; output: string | null }
   | { unit: 'request' | 'image' | 'second'; price: string };
 
-function readRate(raw: unknown, convert?: (usd: number) => string | null) {
+function readRate(raw: unknown) {
   if (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())) raw = Number(raw);
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
-  const converted = convert ? convert(raw) : raw;
-  if (converted == null || converted === '') return null;
-  const value = Number(converted);
-  return !Number.isFinite(value) || (raw > 0 && value < 1e-20) ? null : value;
+  return raw > 0 && raw < 1e-20 ? null : raw;
 }
 
 // The API normally serializes these fields as JSON. Malformed data must never
@@ -37,8 +34,8 @@ function hasSimplePrice(tiers: unknown, config: unknown): boolean {
   });
 }
 
-// 只报单个方案的基础价。不推算分组、折扣、阶梯或可变参数的结算价。
-export function quote(model: PortalModelItem, language = 'en-US', convert?: (usd: number) => string | null): BaseQuote | null {
+// 公开目录已经以站点币种计价，只报单个方案的基础价。不推算分组、折扣、阶梯或可变参数的结算价。
+export function quote(model: PortalModelItem, language = 'en-US'): BaseQuote | null {
   const billing = model.billing;
   if (!billing || model.billing_invalid) return null;
   if ((model.variant_count ?? 0) > 1 || (model.variants?.length ?? 0) > 1) return null;
@@ -47,8 +44,8 @@ export function quote(model: PortalModelItem, language = 'en-US', convert?: (usd
   const amount = modelRateNumber(language);
 
   if (type === 'tokens' && rule === 'standard') {
-    const input = readRate(billing.prompt_rate, convert);
-    const output = readRate(billing.completion_rate, convert);
+    const input = readRate(billing.prompt_rate);
+    const output = readRate(billing.completion_rate);
     if (input === null || output === null || (!input && !output)) return null;
     return {
       unit: 'tokens',
@@ -57,11 +54,11 @@ export function quote(model: PortalModelItem, language = 'en-US', convert?: (usd
     };
   }
   if (type === 'requests' && ['standard', 'fixed', 'per_image'].includes(rule)) {
-    const rate = readRate(billing.fixed_rate, convert);
+    const rate = readRate(billing.fixed_rate);
     return rate ? { unit: rule === 'per_image' ? 'image' : 'request', price: amount(rate) } : null;
   }
   if (type === 'duration' && ['standard', 'fixed', 'per_second'].includes(rule)) {
-    const rate = readRate(billing.duration_rate, convert);
+    const rate = readRate(billing.duration_rate);
     return rate ? { unit: 'second', price: amount(rate) } : null;
   }
   return null;

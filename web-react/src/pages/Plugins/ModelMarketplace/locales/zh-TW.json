@@ -21,7 +21,7 @@
   "model_api": "API 串接",
   "clear_option": "取消選擇",
   "model_desc": "模型簡介",
-  "no_desc": "該模型暫無詳細描述資訊。作為行業領先的 AI 模型，它能夠提供高品質的生成結果。",
+  "no_desc": "該模型暫無詳細描述資訊。",
   "about_model": "關於模型",
   "model_online_desc1": "該模型目前已在全平臺上線。您可以直接在 API 調用或 ",
   "model_online_desc2": " 中使用。如果您有大規模調用需求，請聯繫客服獲取專屬優惠。",

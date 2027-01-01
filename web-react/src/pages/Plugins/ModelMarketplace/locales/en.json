@@ -21,7 +21,7 @@
   "model_api": "API access",
   "clear_option": "Clear selection",
   "model_desc": "Model Overview",
-  "no_desc": "No detailed description available. As an industry-leading AI model, it delivers high-quality generation results.",
+  "no_desc": "No detailed description available.",
   "about_model": "About Model",
   "model_online_desc1": "This model is now available across the platform. You can use it directly via API or in ",
   "model_online_desc2": ". For high-volume usage, contact support for volume pricing.",

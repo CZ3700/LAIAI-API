@@ -36,7 +36,7 @@ function cacheRows(billing: Fields, ext: Fields, tier?: Fields) {
 }
 
 const doubaoExtras = {
-  cached_rate: 'cache_read_short', audio_prompt_rate: 'audio_input', audio_cached_rate: 'audio_cache',
+  audio_prompt_rate: 'audio_input', cached_rate: 'cache_read_short', audio_cached_rate: 'audio_cache',
   fast_prompt_rate: 'low_latency_prompt', fast_completion_rate: 'low_latency_completion',
   fast_cached_rate: 'low_latency_cache', fast_audio_prompt_rate: 'low_latency_audio_prompt',
   fast_audio_cached_rate: 'low_latency_audio_cache',
@@ -147,4 +147,30 @@ export function tokenPricing(billing: Fields, ext: Fields, tiers: Fields[]) {
   const summary = Array.from(ranges.values()).filter(item => item.max > 0);
   const free = ranges.size > 0 && !summary.length && !searchRate;
   return { sections, summary, searchRate, free, disabled: rule === 'gpt_billing' && !ranges.size };
+}
+
+// Cards use the original two/three-line summary. Additional tier and cache
+// prices stay in the detailed table, even when the first tier is free.
+export function tokenCardPrices({ sections, summary }: ReturnType<typeof tokenPricing>) {
+  const first = sections[0];
+  if (first?.limit) {
+    // A free introductory tier must not hide the first billable tier or
+    // mix its input price with the output price of another tier.
+    for (const section of sections) {
+      const rates = section.rows.flatMap(row =>
+        row.compact && row.price > 0 ? [{ label: row.compact, price: row.price }] : []);
+      if (rates.length) return rates;
+    }
+  }
+  const options = first?.rows.filter(row => row.compact === 'starts_at' && row.price > 0);
+  if (options?.length) return [{ label: 'starts_at', price: Math.min(...options.map(row => row.price)) }];
+  return summary.map(({ label, min, max }) => ({ label, price: min || max }));
+}
+
+export function tokenDetailLabel(row: Rate, tiered: boolean) {
+  if (tiered && row.label === 'cache_read_short') return 'cache_read';
+  if (tiered && row.label === 'cache_write_short') return 'cache_write';
+  if (row.resolution && row.label === 'with_input_video') return 'with_video_short';
+  if (row.resolution && row.label === 'without_input_video') return 'without_video_short';
+  return row.label;
 }

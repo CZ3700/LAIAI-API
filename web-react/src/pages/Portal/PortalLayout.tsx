@@ -1,4 +1,4 @@
-import { useDisplayCurrency } from '../Console/useDisplayCurrency';
+import { catalogueSymbol } from '../../utils/catalogueCurrency';
 import { PortalCurrency } from './portalCurrency';
 import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigationType } from 'react-router-dom';
@@ -40,7 +40,7 @@ export function PortalLayout({ activeKey, title, hasInlineSearch, children }: Po
   const { themeMode, toggleTheme } = useThemeStore();
   const site = useSettingsStore(state => state.settings?.site);
   const { isLoggedIn, consolePath } = usePortalConsole();
-  const money = useDisplayCurrency(isLoggedIn);
+  const symbol = useSettingsStore(state => catalogueSymbol(state.settings?.currency));
   const [mobileOpen, setMobileOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -145,7 +145,7 @@ export function PortalLayout({ activeKey, title, hasInlineSearch, children }: Po
   );
 
   return (
-    <PortalCurrency.Provider value={money}>
+    <PortalCurrency.Provider value={symbol}>
     <div className="portal-editorial-shell" data-gateway={activeKey === 'home'} data-page={activeKey}>
       <div className={scrolled ? 'ed-nav-wrap is-scrolled' : 'ed-nav-wrap'}>
         <header className="ed-nav">

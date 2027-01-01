@@ -395,9 +395,9 @@ html.portal-editorial-active.dark,
   }
 }
 
-/* The catalog uses the full work area. Its masthead follows the outer rails. */
+/* The catalogue and documentation align their mastheads to the outer rails. */
 @media (min-width: 768px) {
-  [data-page="models"] :is(.ed-nav, .ed-footer-row) {
+  :is([data-page="models"], [data-page="docs"]) :is(.ed-nav, .ed-footer-row) {
     width: auto;
     margin-inline: clamp(16px, 1.5vw, 32px);
   }

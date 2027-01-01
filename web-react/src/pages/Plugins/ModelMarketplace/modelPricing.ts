@@ -1,4 +1,4 @@
-import { ALL_WEEKDAYS, buildDayMultiplierSegments } from '../../../utils/timeMultipliers.ts';
+import { ALL_WEEKDAYS, buildDayMultiplierSegments, formatClockMinutes, normalizeWeekdays } from '../../../utils/timeMultipliers.ts';
 import { resolveFreeImageCount } from '../../../utils/billingFreeImages.ts';
 
 // The request calculator counts one call for fixed/standard rules, including
@@ -131,6 +131,35 @@ export function billingSchedule(ext?: Config): BillingPeriod[] {
     }
   }
   return Array.from(periods.values());
+}
+
+// Present the configured windows in order and fold the rest into one
+// standard rate only when this represents the entire weekly schedule exactly.
+export function displaySchedule(ext: Config) {
+  const periods = billingSchedule(ext);
+  const row = (period: BillingPeriod) => ({ windows: [period], rate: period.rate, standard: false });
+  const remaining = new Set(periods);
+  const rows = [];
+  if (!periods.length || !Array.isArray(ext.time_multipliers)) return [];
+  for (const rule of ext.time_multipliers) {
+    const days = normalizeWeekdays(rule.days);
+    const period = periods.find(p => remaining.has(p) && p.days.length === days.length &&
+      p.days.every((day, i) => day === days[i]) && (rule.all_day
+        ? p.startMin === 0 && p.endMin === 1440
+        : rule.start === formatClockMinutes(p.startMin) && rule.end === formatClockMinutes(p.endMin)));
+    // Overlaps, overnight windows and weekday-dependent fallbacks must
+    // retain the expanded breakdown calculated by the billing contract.
+    if (!period) return periods.map(row);
+    remaining.delete(period);
+    rows.push(row(period));
+  }
+  if (remaining.size) {
+    const windows = [...remaining];
+    const rate = windows[0].rate;
+    if (windows.some(p => p.rate !== rate)) return periods.map(row);
+    rows.push({ windows, rate, standard: true });
+  }
+  return rows;
 }
 
 const tableRules = new Set(['vidu_image', 'vidu_video', 'kling_video', 'volc_enhance_cascade', 'volc_audio_gen']);

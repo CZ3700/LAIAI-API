@@ -93,12 +93,11 @@ test('Localized quotes retain sub-cent precision', () => {
   assert.deepEqual(quote({ billing }, 'pt'), { unit: 'tokens', input: '0,10', output: '0,0000125' });
 });
 
-test('public rates apply the profile rate once and keep the raw USD values', async () => {
+test('public rates are in site currency even when the wallet uses a separate conversion', async () => {
   const { currencyFormatter } = await import('../Console/displayCurrency.ts');
   const cny = currencyFormatter('CNY', '7.25');
   const model = { billing: tokens };
-  assert.deepEqual(quote(model, 'zh', cny.convert), { unit: 'tokens', input: '0.725', output: '3.625' });
-  assert.deepEqual(quote(model, 'zh'), { unit: 'tokens', input: '0.10', output: '0.50' });
-  assert.equal(quote({billing:{billing_type:'requests',billing_rule:'per_image',fixed_rate:'0.00000001'}}, 'en', cny.convert).price, '0.0000000725');
-  assert.equal(quote(model, 'en', () => null), null);
+  assert.deepEqual(quote(model, 'zh', cny.convert), { unit: 'tokens', input: '0.10', output: '0.50' });
+  assert.equal(quote({ billing: { billing_type: 'requests', billing_rule: 'per_image', fixed_rate: '0.00000001' } }, 'en', cny.convert).price, '0.00000001');
+  assert.equal(quote({ billing: { billing_type: 'requests', billing_rule: 'per_image', fixed_rate: '0.13' } }, 'zh').price, '0.13');
 });

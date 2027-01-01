@@ -1,6 +1,8 @@
 /* Use the same two rails for the masthead, tools and model rows. */
 @media (max-width: 991px) {
-  .mp-heading:not(.is-detail) { gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .mp-section-head { position: static; }
+  .mp-section-types button { width: 36px; height: 36px; }
+  .mp-heading { gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
   .mp-heading h1 { min-width: 0; flex: 1; font-size: clamp(25px, 7.4vw, 32px); }
   .mp-heading sup {
     top: -.85em;
@@ -33,7 +35,8 @@
     flex: 1 1 0;
     max-width: none;
     padding: 0;
-    border-bottom: 0;
+    border: 0;
+    background: transparent;
     font-size: 16px;
   }
   .mp-find .mp-search input::placeholder { font-size: 14px; }
@@ -76,12 +79,27 @@
 
 @media (max-width: 767px) {
   .mp-wrap { padding-top: 16px; padding-bottom: 36px; }
-  .mp-results > :is(.mp-grid,.mp-list), .mp-related .mp-grid {
+  .mp-subsection :is(.mp-grid,.mp-list), .mp-related .mp-grid {
     margin-top: 0;
     gap: 0;
     border-top: 0;
     grid-template-columns: minmax(0,1fr);
   }
+  .mp-subsection .mp-grid { gap: 10px; }
+  .mp-subsection .mp-grid .mp-card {
+    border: 1px solid var(--ui-line);
+    background: var(--ui-panel);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .mp-subsection .mp-card-logo { width: 38px; height: 38px; }
+  .mp-subsection .mp-card-logo img { width: 26px; height: 26px; }
+  .mp-subsection .mp-model-name h3 { font-size: 15px; }
+  .mp-subsection .mp-identity { align-items: center; }
+  .mp-subsection .mp-identity .mp-copy { width: 36px; height: 36px; margin: -6px 0; }
+  .mp-subsection .mp-card-pricing { padding-left: 0; }
+  .mp-subsection .mp-list .mp-card { padding: 13px 0; }
+  .mp-subsection .mp-list .mp-identity { padding-inline-end: 3px; }
   .mp-related .mp-grid { border-top: 1px solid var(--ui-border); }
   .mp-card {
     --text-inset: 40px;
@@ -107,12 +125,9 @@
   .mp-card-intro, .mp-card-pricing { padding-left: var(--text-inset); }
   .mp-card-intro { font-size: 14px; line-height: 1.6; }
   .mp-card .mp-card-pricing { padding-top: 0; border: none; }
-  .mp-card .mp-prices { flex-direction: row; flex-wrap: wrap; gap: 4px 16px; }
   .mp-card .mp-rate { gap: 0 5px; }
   .mp-card .mp-rate > span { font-size: 12px; }
   .mp-card .mp-rate > strong { font-size: 14px; margin: 0; }
-  .mp-card .mp-rate small { margin-left: 6px; }
-  .mp-card .mp-original-price { display: none; }
   .mp-list .mp-card {
     grid-template-columns: minmax(0, 1fr) auto;
     padding: 16px 0;
@@ -120,27 +135,17 @@
   }
   .mp-list .mp-identity { grid-column: 1/-1; }
   .mp-list .mp-card-pricing { grid-area: 2/1; }
-  .mp-list .mp-rate > span + strong { margin-left: 0; }
   .mp-list .mp-row-actions { grid-area: 2/2; margin-right: -8px; }
   .mp-row-actions button { padding: 0 8px; min-width: 36px; min-height: 38px; border: 0; color: var(--ui-muted); }
   .mp-expanded { grid-template-columns: minmax(0,1fr); padding: 12px; }
   .mp-rail-cards .mp-card { --text-inset: 0px; padding-inline: 12px; }
   .mp-empty { padding-block: 48px; text-align: center; }
-  .mp-model-info { gap: 20px; padding-block: 22px 26px; }
-  .mp-headline-price .mp-prices { gap: 6px 16px; }
-  .mp-headline-price .mp-rate { gap: 6px; }
-  .mp-headline-price .mp-rate strong { font-size: 17px; }
-  .mp-model-info .mp-detail-providers { gap: 8px; font-size: 13px; margin-bottom: 9px; }
-  .mp-model-info .mp-detail-providers > span + span:not(.mp-offline)::before { content: '·'; }
-  .mp-model-info .mp-detail-providers > span svg { display: none; }
-  .mp-detail .mp-model-info .mp-formats { margin-top: 12px; gap: 8px 14px; }
   .mp-model-info .mp-formats svg { display: none; }
   .mp-model-info .mp-formats-group { gap: 6px; }
   .mp-model-info .mp-formats-group span + span::before { content: '·'; color: var(--ui-muted); }
 }
 @media (max-width: 360px) {
   .mp-wrap { --mp-edge: 12px; }
-  .mp-card .mp-prices { column-gap: 10px; }
   .mp-category-strip { gap: 16px; }
 }
 

@@ -8,8 +8,8 @@ import './modelRate.css';
 export default function ModelRate({ model, label = false }: { model: PortalModelItem; label?: boolean }) {
   const { lang, copy: { home } } = usePortalCraftCopy();
   const text = home.rate;
-  const { symbol, convert } = useContext(PortalCurrency);
-  const rate = quote(model, lang, convert);
+  const symbol = useContext(PortalCurrency);
+  const rate = quote(model, lang);
 
   return (
     <span className="relay-rate" data-unit={rate ? rate.unit : undefined} title={home.terms}>

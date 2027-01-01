@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getAnnouncementLabel, getAnnouncementDisplayTime } from '../../../utils/announcement';
 import { applyDocsContentVars, buildDocHref, formatPresetDocTitle, formatPresetCategoryName } from '../../../utils/docsContentVars';
 import { usePublicAnnouncements } from '../ModelMarketplace/usePublicAnnouncements';
@@ -13,7 +13,7 @@ import {
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
-import { docExamples, headingId, snippetLanguage } from './docExamples';
+import { buildOutline, hasMarkdownTitle, parseMarkdownBlocks, parseTabs } from './docExamples';
 import { searchDocs } from './docSearch';
 import './docsReader.css';
 
@@ -106,11 +106,23 @@ function CopyButton({ value, markdown = false }: { value: string; markdown?: boo
   );
 }
 
-function ExampleTabs({ items, markdownComponents }: {
+// Scrolling the sidebar must not move the article or disturb the current selection.
+function revealSelection(pane?: Element | null) {
+  const item = pane?.querySelector('[aria-current]');
+  if (!pane || !item) return;
+  const bounds = pane.getBoundingClientRect();
+  const active = item.getBoundingClientRect();
+  if (active.top < bounds.top) pane.scrollTop += active.top - bounds.top;
+  else if (active.bottom > bounds.bottom) pane.scrollTop += active.bottom - bounds.bottom;
+}
+
+function ExampleTabs({ items, markdownComponents, onChange }: {
+  onChange: () => void;
   items: { title: string; content: string }[];
   markdownComponents: React.ComponentProps<typeof ReactMarkdown>['components'];
 }) {
   const [current, setCurrent] = useState(0);
+  useLayoutEffect(onChange, [current, onChange]);
   if (!items.length) return null;
   return (
     <div className="doc-tabs">
@@ -127,41 +139,6 @@ function ExampleTabs({ items, markdownComponents }: {
     </div>
   );
 }
-
-// ----------------------------------------------------
-// 辅助函数：解析多块自定义容器类型 (Cards, Steps, Tabs)
-// ----------------------------------------------------
-const parseMarkdownBlocks = (text: string) => {
-  const sections: { type: string; content: string }[] = [];
-  const lines = text.split('\n');
-  let currentType = 'markdown';
-  let currentContent: string[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim().startsWith(':::')) {
-      if (currentContent.length > 0) {
-        sections.push({ type: currentType, content: currentContent.join('\n') });
-        currentContent = [];
-      }
-
-      const typeMatch = line.match(/^:::\s*(\w+)/);
-      if (typeMatch && currentType === 'markdown') {
-        currentType = typeMatch[1];
-      } else {
-        currentType = 'markdown';
-      }
-    } else {
-      currentContent.push(line);
-    }
-  }
-
-  if (currentContent.length > 0) {
-    sections.push({ type: currentType, content: currentContent.join('\n') });
-  }
-
-  return sections;
-};
 
 // 解析 Cards 内容块中的卡片
 const parseCards = (content: string) => {
@@ -195,21 +172,6 @@ const parseCards = (content: string) => {
   }
 
   return items;
-};
-
-// 解析 Tabs 中的子选项卡
-const parseTabs = (content: string) => {
-  const tabs: { title: string; content: string }[] = [];
-  const tabBlocks = content.split(/^[ \t]*===[ \t]*/m).slice(1);
-
-  for (const block of tabBlocks) {
-    const lines = block.split('\n');
-    const title = lines[0].trim();
-    const tabContent = lines.slice(1).join('\n').trim();
-    tabs.push({ title, content: tabContent });
-  }
-
-  return tabs;
 };
 
 const cardIcons: Record<string, typeof FileText> = {
@@ -727,36 +689,25 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
     return path;
   }, [treeData, selectedDocId]);
 
-  interface TocItem {
-    text: string;
-    level: number;
-    anchor: string;
-  }
-  const { tocList, hasH1 } = useMemo(() => {
-    let hasH1 = false;
-    const lines = processedContent.split('\n');
-    const list: TocItem[] = [];
-    let inFence = false;
-    lines.forEach((line: string) => {
-      if (/^\s*(```|~~~)/.test(line)) {
-        inFence = !inFence;
-        return;
-      }
-      if (inFence) return;
-      if (/^#\s+/.test(line)) hasH1 = true;
-      const match = line.match(/^(##|###)\s+(.+)$/);
-      if (match) {
-        const level = match[1].length;
-        const text = match[2]
-          .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-          .replace(/[`*_~]/g, '')
-          .trim();
-        const anchor = headingId(text);
-        list.push({ text, level, anchor });
-      }
-    });
-    return { tocList: list, hasH1 };
-  }, [processedContent]);
+  const hasH1 = useMemo(() => hasMarkdownTitle(processedContent), [processedContent]);
+  const articleRef = useRef<HTMLElement>(null);
+  const catalogueRef = useRef<HTMLDivElement>(null);
+  const outlineRef = useRef<HTMLElement>(null);
+  const [tocList, setTocList] = useState<ReturnType<typeof buildOutline>>([]);
+  const updateOutline = useCallback(() => {
+    const headings = Array.from(articleRef.current?.querySelectorAll<HTMLElement>('h2, h3') ?? []);
+    const items = buildOutline(headings);
+    headings.forEach((el, index) => { el.id = items[index].anchor; });
+    setTocList(items);
+  }, []);
+
+  useLayoutEffect(() => {
+    revealSelection(catalogueRef.current?.querySelector('.doc-tree'));
+  }, [selectedDocId, expandedMenuKeys, collapsed, screens.lg, treeData]);
+
+  useLayoutEffect(() => {
+    revealSelection(outlineRef.current);
+  }, [activeAnchor, screens.xl, tocList]);
 
   // The portal scrolls as a single document. Its sticky header also sets
   // the scroll margin on article headings, including direct hash links.
@@ -863,49 +814,34 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
       );
     });
 
-  const examples = useMemo(() => docExamples(processedContent), [processedContent]);
-  const showExamples = !!screens.xl && pluginEnabled && !forbidden && !loading && !detailLoading && examples.length > 0;
-  const [exampleIndex, setExampleIndex] = useState(0);
-  const example = examples[exampleIndex] ?? examples[0];
-  useEffect(() => { setExampleIndex(0); }, [examples]);
-  useEffect(() => {
-    if (!showExamples || !activeAnchor) return;
-    const index = examples.findIndex(item => headingId(item.heading) === activeAnchor);
-    if (index >= 0) setExampleIndex(index);
-  }, [activeAnchor, examples, showExamples]);
-
   // Keep the highlighted Markdown mounted while scrolling and filtering the index.
   const article = useMemo(() => {
     if (loading || detailLoading) return <div className="doc-state"><Spin /></div>;
     if (!docDetail) return <Empty description={docsT(treeData.length ? 'client_empty_desc' : 'no_docs')} image={Empty.PRESENTED_IMAGE_SIMPLE} />;
 
+    const titleRow = (title: React.ReactNode) => (
+      <div className="doc-title">
+        <h1>{title}</h1>
+        <div className="doc-title-actions">
+          <CopyButton value={processedContent} markdown />
+          {screens.lg && !screens.xl && (
+            <button type="button" className="doc-tool" aria-label={docsT('client_toc_title')}
+              title={docsT('client_toc_title')} onClick={() => setOpenOutlineDrawer(true)}>
+              <ListTree size={17} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+
     const markdownComponents = {
-      h1: ({ children, node, ...props }: any) => {
+      h1: ({ children }: any) => {
         const rawText = extractText(children).trim();
         const resolvedH1 =
           docDetail?.slug && docDetail.slug !== 'codex-claude-guide' && rawText
             ? cleanTitle(rawText, docDetail.slug)
             : null;
-        return <h1 {...props}>{resolvedH1 || children}</h1>;
-      },
-      h2: ({ children, node, ...props }: any) => {
-        const text = extractText(children);
-        const anchor = headingId(text);
-        const endpoint = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*|https?:\/\/\S+)$/.exec(text.trim());
-        if (endpoint) {
-          return (
-            <h2 id={anchor} {...props} className="doc-endpoint">
-              <strong>{endpoint[1]}</strong><span>{endpoint[2]}</span>
-              <CopyButton value={endpoint[2]} />
-            </h2>
-          );
-        }
-        return <h2 id={anchor} {...props}>{children}</h2>;
-      },
-      h3: ({ children, node, ...props }: any) => {
-        const text = extractText(children);
-        const anchor = headingId(text);
-        return <h3 id={anchor} {...props}>{children}</h3>;
+        return titleRow(resolvedH1 || children);
       },
       a: ({ href, children, node, ...props }: any) => {
         const isExternal = typeof href === 'string' && /^https?:\/\//i.test(href);
@@ -936,25 +872,10 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           ? /language-([^\s]+)/.exec(code.props.className || '')?.[1]
           : '';
         const value = extractText(children).replace(/\n$/, '');
-        const index = showExamples ? examples.findIndex(item =>
-          item.line === node?.position?.start?.line && item.code === value) : -1;
-        if (index >= 0) {
-          return (
-            <div className="doc-sample-row">
-              <button type="button" aria-controls="doc-sample" onClick={() => {
-                setExampleIndex(index);
-                document.getElementById('doc-sample')?.focus({ preventScroll: true });
-              }}>
-                <Terminal size={15} />{examples[index].language}
-              </button>
-              <CopyButton value={value} />
-            </div>
-          );
-        }
         return (
           <div className="doc-example">
             <div className="doc-example-bar">
-              <span>{snippetLanguage(language || '', value)}</span>
+              <span>{language || 'text'}</span>
               <CopyButton value={value} />
             </div>
             <pre tabIndex={0}>{children}</pre>
@@ -1001,8 +922,8 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
     const blocks = parseMarkdownBlocks(processedContent);
 
     return (
-      <article className="docs-content-article" key={docDetail.id}>
-        {!hasH1 && docDetail.title && <h1>{currentDocTitle || docDetail.title}</h1>}
+      <article ref={articleRef} className="docs-content-article" key={docDetail.id}>
+        {!hasH1 && docDetail.title && titleRow(currentDocTitle || docDetail.title)}
         {blocks.map((block, idx) => {
           if (block.type === 'markdown') {
             return (
@@ -1044,6 +965,7 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
                 key={idx}
                 items={tabItems}
                 markdownComponents={markdownComponents}
+                onChange={updateOutline}
               />
             );
           }
@@ -1053,13 +975,13 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           <div className="doc-pagination">
             {prevArticle && (
               <Link to={articleHref(prevArticle.id)} rel="prev">
-                <small>← {docsT('prev_doc')}</small>
+                <small>{docsT('prev_doc')}</small>
                 {prevArticle.title}
               </Link>
             )}
             {nextArticle && (
               <Link to={articleHref(nextArticle.id)} rel="next">
-                <small>{docsT('next_doc')} →</small>
+                <small>{docsT('next_doc')}</small>
                 {nextArticle.title}
               </Link>
             )}
@@ -1067,7 +989,9 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
         )}
       </article>
     );
-  }, [loading, detailLoading, docDetail, processedContent, hasH1, currentDocTitle, treeData, basePath, prevArticle, nextArticle, docsT, navigate, showExamples, examples]);
+  }, [loading, detailLoading, docDetail, processedContent, hasH1, currentDocTitle, treeData, basePath, prevArticle, nextArticle, docsT, navigate, updateOutline, screens.lg, screens.xl]);
+
+  useLayoutEffect(updateOutline, [article, pluginEnabled, forbidden, updateOutline]);
 
   const activeIndex = tocList.findIndex(item => item.anchor === activeAnchor);
   const outline = (
@@ -1116,10 +1040,6 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
         </div>
       )}
       {renderSidebarTree(filteredTree)}
-      <div className="doc-related">
-        <Link to="/home/models?tab=models">{copy.nav.models}</Link>
-        <Link to="/apikeys">{copy.home.steps[0][0]}</Link>
-      </div>
     </nav>
   );
   const hasOutline = pluginEnabled && !forbidden && tocList.length > 0;
@@ -1129,9 +1049,9 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
   const treeOpen = compact ? openTreeDrawer : !collapsed;
 
   return (
-    <PortalLayout activeKey="docs">
-      <div className="ed-wrap doc-reader" data-folded={collapsed} data-outline={hasOutline} data-examples={showExamples}>
-        <div className="doc-catalogue">
+    <PortalLayout activeKey="docs" hasInlineSearch>
+      <div className="ed-wrap doc-reader" data-folded={collapsed} data-outline={hasOutline}>
+        <div ref={catalogueRef} className="doc-catalogue">
           <div className="doc-tools">
             <button type="button" className="doc-tool" aria-label={dialogTitle} title={dialogTitle}
               aria-expanded={treeOpen} onClick={toggleTree}>
@@ -1163,57 +1083,39 @@ const RelayAPI: React.FC<RelayAPIProps> = ({ apiPrefix, baseRoute }) => {
           {!compact && !collapsed && tree}
         </div>
 
-        <div id="docs-main-content">
-          {forbidden || !pluginEnabled ? (
-            <div className="doc-state">
-              {forbidden ? <AlertTriangle /> : <BookOpen />}
-              <h1>{forbidden ? docsT('client_restricted') : docsT('client_plugin_disabled')}</h1>
-              <p>{forbidden ? docsT('client_restricted_desc') : docsT('client_plugin_disabled_desc')}</p>
-              <Link className="ed-btn-primary" to={isSitePortalPro ? '/home-pro' : consolePath}>
-                {docsT('client_back_to_dashboard')}
-              </Link>
-            </div>
-          ) : (
-            <>
-              <div className="doc-byline">
-                <span>{breadcrumbs.slice(0, -1).join('  /  ') || copy.nav.docs}</span>
-                {processedContent && !detailLoading && <CopyButton key={selectedDocId} value={processedContent} markdown />}
-                {hasOutline && !compact && !screens.xl && (
-                  <button type="button" className="doc-tool" aria-label={docsT('client_toc_title')}
-                    title={docsT('client_toc_title')} onClick={() => setOpenOutlineDrawer(true)}>
-                    <ListTree size={17} />
-                  </button>
-                )}
+        <div className="doc-prose">
+          <div id="docs-main-content">
+            {forbidden || !pluginEnabled ? (
+              <div className="doc-state">
+                {forbidden ? <AlertTriangle /> : <BookOpen />}
+                <h1>{forbidden ? docsT('client_restricted') : docsT('client_plugin_disabled')}</h1>
+                <p>{forbidden ? docsT('client_restricted_desc') : docsT('client_plugin_disabled_desc')}</p>
+                <Link className="ed-btn-primary" to={isSitePortalPro ? '/home-pro' : consolePath}>
+                  {docsT('client_back_to_dashboard')}
+                </Link>
               </div>
-              {article}
-            </>
-          )}
+            ) : (
+              <>
+                {breadcrumbs.length > 0 && (
+                  <nav className="doc-byline" aria-label={copy.nav.docs}>
+                    {breadcrumbs.map((crumb, index) => (
+                      <React.Fragment key={index}>
+                        {index > 0 && <span aria-hidden="true">/</span>}
+                        <span aria-current={index === breadcrumbs.length - 1 ? 'page' : undefined}>{crumb}</span>
+                      </React.Fragment>
+                    ))}
+                  </nav>
+                )}
+                {article}
+              </>
+            )}
+          </div>
         </div>
 
-        {screens.xl && (hasOutline || showExamples) && (
-          <aside className="doc-toc">
-            {hasOutline && <><h2>{docsT('client_toc_title')}</h2>{outline}</>}
-            {showExamples && (
-              <section id="doc-sample" tabIndex={-1} aria-label={docsT('preset_slugs.examples')}>
-                <div className="doc-example">
-                  <div className="doc-example-bar">
-                    {examples.length > 1 ? (
-                      <select aria-label={docsT('preset_slugs.examples')} value={examples.indexOf(example)}
-                        onChange={event => setExampleIndex(Number(event.target.value))}>
-                        {examples.map((item, i) => (
-                          <option key={item.line} value={i}>{i + 1}. {item.language}{item.heading && ' · ' + item.heading}</option>
-                        ))}
-                      </select>
-                    ) : <span>{example.language}{example.heading && ' · ' + example.heading}</span>}
-                    <CopyButton key={selectedDocId + ':' + example.line} value={example.code} />
-                  </div>
-                  <ReactMarkdown key={example.line} rehypePlugins={[rehypeHighlight]}
-                    components={{ pre: ({ children }) => <pre tabIndex={0}>{children}</pre> }}>
-                    {example.source}
-                  </ReactMarkdown>
-                </div>
-              </section>
-            )}
+        {screens.xl && hasOutline && (
+          <aside ref={outlineRef} className="doc-toc">
+            <h2>{docsT('client_toc_title')}</h2>
+            {outline}
           </aside>
         )}
       </div>

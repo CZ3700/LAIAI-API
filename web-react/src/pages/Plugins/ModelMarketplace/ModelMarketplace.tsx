@@ -1,4 +1,4 @@
-import { useDisplayCurrency } from '../../Console/useDisplayCurrency';
+import { catalogueSymbol, marketplaceAmount } from '../../../utils/catalogueCurrency';
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { getAnnouncementLabel, getAnnouncementDisplayTime } from '../../../utils/announcement';
 import { modelMatchesKeyword } from '../../../utils/modelKeywordMatch';
@@ -31,7 +31,7 @@ import { isTextModelType, localizeFeatureTag, localizeGroupName, resolveContentL
 import { setLobeIconVersions, withLobeIconVersion } from '../../../components/SmartSvgIcon';
 import useSettingsStore from '../../../store/settings';
 import { formatApiDateTime, parseApiTimeAsUtc } from '../../../utils/timedisplay';
-import { tokenPricing } from './tokenPricing';
+import { tokenCardPrices, tokenDetailLabel, tokenPricing } from './tokenPricing';
 import {
   formatClockMinutes,
   formatRate,
@@ -41,13 +41,13 @@ import {
 import ModelApi from './ModelApi';
 import { modelModalities, type Modality } from './modelModalities';
 import {
-  billingSchedule, billingTimeZone, durationUnitKey, extraImagePrice, falReferenceRates, getEffectiveMarketplaceDiscount, kling4Rates, klingMultipliers,
+  displaySchedule, billingTimeZone, durationUnitKey, extraImagePrice, falReferenceRates, getEffectiveMarketplaceDiscount, kling4Rates, klingMultipliers,
   modelGroupRatio, requestUnitKey, tableRates, usesPricingTiers, videoSecondPrices,
   type MarketplaceDiscount, type PublicGroupPricing,
 } from './modelPricing';
 import { FormatIcon, formats, ModelFormats, parseFormat } from './ModelFormats';
-import { ModelSpotlight } from './ModelSpotlight';
-import { filterDetailGroup, marketplaceNumber, peersFor, selectRoutes, showcase, type Selection } from './catalogue';
+import { catalogueSections } from './catalogueSections';
+import { filterDetailGroup, marketplaceNumber, peersFor, selectRoutes, type Selection } from './catalogue';
 import { modelRateNumber } from '../../../utils/modelRateNumber';
 import TrendingPage from './TrendingPage';
 import { descriptionFor } from './modelDescriptions';
@@ -194,58 +194,44 @@ function marketplaceWeekdayLabels(lang: string): string[] {
   return WEEKDAY_LABELS[marketplaceLang(lang)];
 }
 
-function getSiteClockParts(tz: string): { weekday: number; minutes: number } {
-  const mapWeekday = (shortDay: string): number => {
-    const k = shortDay.slice(0, 3).toLowerCase();
-    if (k === 'mon') return 1;
-    if (k === 'tue') return 2;
-    if (k === 'wed') return 3;
-    if (k === 'thu') return 4;
-    if (k === 'fri') return 5;
-    if (k === 'sat') return 6;
-    if (k === 'sun') return 7;
-    return 1;
-  };
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(new Date());
-    const wdStr = parts.find((p) => p.type === 'weekday')?.value || 'Mon';
-    const hr = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
-    const mn = Number(parts.find((p) => p.type === 'minute')?.value || 0);
-    return {
-      weekday: mapWeekday(wdStr),
-      minutes: (Number.isFinite(hr) ? hr : 0) * 60 + (Number.isFinite(mn) ? mn : 0),
+// The rate windows use the billing service's Shanghai clock. Keep this
+// separate from the catalogue so ticking does not rerender the cards.
+const operatingZone = billingTimeZone(true);
+const billingClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: operatingZone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+const billingDay = new Intl.DateTimeFormat('en-US', { timeZone: operatingZone, weekday: 'short' });
+
+function useBillingClock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const refresh = () => setNow(new Date());
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      if (!document.hidden) {
+        refresh();
+        timer = window.setInterval(refresh, 1000);
+      }
     };
-  } catch {
-    const now = new Date();
-    const d = now.getDay();
-    return {
-      weekday: d === 0 ? 7 : d,
-      minutes: now.getHours() * 60 + now.getMinutes(),
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
     };
-  }
+  }, []);
+  const clock = billingClock.format(now);
+  const [hour, minute] = clock.split(':').map(Number);
+  const weekday = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(billingDay.format(now)) + 1;
+  return { clock, weekday, minutes: hour * 60 + minute };
 }
 
 function BillingSchedule({ ext, brief }: { ext: Record<string, unknown>; brief?: boolean }) {
   const { t, i18n } = useTranslation('model_marketplace');
-  const periods = useMemo(() => billingSchedule(ext), [ext]);
-  const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60000));
-  useEffect(() => {
-    const refresh = () => setMinute(Math.floor(Date.now() / 60000));
-    const timer = window.setTimeout(refresh, 60000 - Date.now() % 60000);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [minute]);
+  const periods = useMemo(() => displaySchedule(ext), [ext]);
+  const { clock, weekday, minutes } = useBillingClock();
   if (!periods.length) return null;
-  const { weekday, minutes } = getSiteClockParts(billingTimeZone(true));
   const lang = i18n.language;
   const labels = marketplaceWeekdayLabels(lang);
   const everyday = ALL_DAY_LABEL[marketplaceLang(lang)];
@@ -254,22 +240,23 @@ function BillingSchedule({ ext, brief }: { ext: Record<string, unknown>; brief?:
       <div className="mp-schedule-title">
         <Clock size={13} aria-hidden />
         <strong>{t('time_multiplier_schedule')}</strong>
-        <span>{t('time_multiplier_formula')}</span>
+        <span>· {t('time_multiplier_formula')}</span>
       </div>
-      {periods.map(({ startMin, endMin, days, rate }, index) => {
-        const active = days.includes(weekday) && startMin <= minutes && minutes < endMin;
+      {periods.map(({ windows, standard, rate }, index) => {
+        const active = windows.some(p => p.days.includes(weekday) && p.startMin <= minutes && minutes < p.endMin);
+        const { startMin, endMin, days } = windows[0];
+        const time = startMin === 0 && endMin === 1440
+          ? t('all_day') : formatClockMinutes(startMin) + ' ~ ' + formatClockMinutes(endMin);
         return (
           <div className="mp-slot-row" key={index} aria-current={active || undefined}>
-            <span>{startMin === 0 && endMin === 1440
-              ? t('all_day') : formatClockMinutes(startMin) + ' – ' + formatClockMinutes(endMin)}</span>
-            <span>{formatWeekdayRange(days, labels, everyday)}</span>
+            <span>{standard ? t('unplanned_period') : time + ' · ' + formatWeekdayRange(days, labels, everyday)}</span>
             {active && <span>{t('current_active_slot')}</span>}
-            <strong>{isFreeTimeMultiplier(rate) ? t('free') : formatRate(rate) + '×'}</strong>
+            <strong>{isFreeTimeMultiplier(rate) ? t('free') : formatRate(rate) + 'x'}</strong>
           </div>
         );
       })}
       <div className="mp-schedule-time">
-        <Info size={12} aria-hidden />{t('live_timezone_current_time')} {formatClockMinutes(minutes)} UTC+8
+        <Info size={12} aria-hidden />{t('live_timezone_note_prefix')} ({t('live_timezone_current_time')} <time title={operatingZone}>{clock} UTC+8</time>)
       </div>
     </div>
   );
@@ -1499,64 +1486,68 @@ function featureLabels(raw: MarketplaceModel['feature_attributes']): string[] {
     : [];
 }
 
-function ModelSummary({ model, groups, price, displayName, description, switcher }: {
+function ModelSummary({ model, groups, displayName, description, switcher }: {
   model: MarketplaceModel;
   groups: string[];
-  price: React.ReactNode;
   displayName: (name?: string, english?: string, fallback?: string) => string;
   description: string;
   switcher: React.ReactNode;
 }) {
   const { t: tp, i18n } = useTranslation('model_marketplace');
   const { t } = useTranslation();
-  const route = marketplaceVariants(model)[0];
-  const title = route.name || model.name || model.original_id || route.model_id;
-  const type = displayName(route.type_name, route.type_name_en, '');
+  const variants = marketplaceVariants(model);
+  const route = variants[0];
+  const title = model.original_id || route.name || model.name || route.model_id;
   const provider = displayName(route.provider_name, route.provider_name_en, '');
-  const attributes = featureLabels(route.feature_attributes)
-    .map(value => localizeFeatureTag(value, (key, raw) => t(key, displayName(raw, undefined, raw))));
+  const types = new Set(variants.map(v => displayName(v.type_name, v.type_name_en, '')).filter(Boolean));
+  const attributes = new Set(variants.flatMap(v => featureLabels(v.feature_attributes))
+    .map(value => localizeFeatureTag(value, (key, raw) => t(key, displayName(raw, undefined, raw)))));
   return (
-    <div className="mp-model-info">
-      <div>
-        <div className="mp-detail-providers">
-          {provider && <span>{provider}</span>}
-          {type && <span>{getTypeIcon(route.type_name)}{type}</span>}
-          {isModelUnavailable(route) && <span className="mp-offline">{tp('unavailable')}</span>}
-        </div>
-        <div className="mp-detail-title">
-          <MarketplaceIcon src={lobeIconSrc(route.logo || model.logo, route.provider_logo, modelBrand(route))} size={44} />
+    <section className="mp-model-info">
+      <div className="mp-detail-title">
+        <MarketplaceIcon src={lobeIconSrc(route.logo || model.logo, route.provider_logo, modelBrand(route))} size={44} />
+        <div>
           <h1>{title}</h1>
+          <div className="mp-detail-providers">
+            {provider && (
+              <span>
+                <MarketplaceIcon src={lobeIconSrc(route.provider_logo, null, route.provider_name_en || provider)} size={14} />
+                {provider}
+              </span>
+            )}
+            {isModelUnavailable(route) && <span className="mp-offline">{tp('unavailable')}</span>}
+          </div>
         </div>
-        <div className="mp-model-id">
-          <code>{route.model_id}</code>
-          {route.model_id && <CopyModelIdButton key={route.model_id} modelId={route.model_id} />}
-          {switcher}
-        </div>
-        {description && <p>{description}</p>}
+        {switcher}
+      </div>
+      <h2><Info size={14} aria-hidden />{tp('model_desc')}</h2>
+      <p>{description || tp('no_desc')}</p>
+      <div className="mp-route-summary">
         <ModelFormats {...modelModalities(route)} expanded />
+        {route.context_length != null && route.context_length > 0 && (
+          <span>{tp('context_window')} {route.context_length.toLocaleString(toDisplayLocale(i18n.language))}</span>
+        )}
+        {groups.length > 0 && <span>{tp('routes')} · {groups.join(' · ')}</span>}
       </div>
-      <div className="mp-detail-overview">
-        {price && <div className="mp-headline-price">{price}</div>}
-        <dl className="mp-specs">
-          {route.billing && !route.billing_invalid && <div>
-            <dt>{tp('billing_type_col')}</dt><dd>{getBillingLabel(route.billing, tp)}</dd>
-          </div>}
-          {route.context_length != null && route.context_length > 0 && <div>
-            <dt>{tp('context_window')}</dt>
-            <dd>{route.context_length.toLocaleString(toDisplayLocale(i18n.language))}</dd>
-          </div>}
-          {!!attributes.length && <div>
-            <dt>{tp('capability_attributes')}</dt><dd>{attributes.join(' · ')}</dd>
-          </div>}
-          {!!groups.length && <div>
-            <dt>{tp('routes')}</dt><dd>{groups.join(' · ')}</dd>
-          </div>}
-          {route.created_at && <div>
-            <dt>{tp('listed_on')}</dt><dd>{formatApiDateTime(route.created_at, 'YYYY-MM-DD')}</dd>
-          </div>}
-        </dl>
-      </div>
-    </div>
+      <dl className="mp-specs">
+        <div>
+          <dt>{tp('model_type')}</dt>
+          <dd>{types.size ? [...types].map(type => <span key={type}>{type}</span>) : '—'}</dd>
+        </div>
+        <div>
+          <dt>{tp('capability_attributes')}</dt>
+          <dd>{attributes.size ? [...attributes].map(value => <span key={value}>{value}</span>) : '—'}</dd>
+        </div>
+        <div>
+          <dt>{tp('pricing_plan')}</dt>
+          <dd>{tp('pricing_count', { count: variants.length })}</dd>
+        </div>
+        <div>
+          <dt>{tp('updated_at')}</dt>
+          <dd>{model.created_at ? formatApiDateTime(model.created_at, 'YYYY-MM-DD') : '—'}</dd>
+        </div>
+      </dl>
+    </section>
   );
 }
 
@@ -1668,7 +1659,6 @@ const ModelMarketplace: React.FC = () => {
   const locale = toDisplayLocale(uiLang);
   const formatDecimal = useMemo(() => marketplaceNumber(locale), [locale]);
   const formatRate = modelRateNumber(locale);
-  const rateUnit = (unit: string) => unit === '/1M' || unit === '/ 1M' ? tp('unit_per_million_tokens') : unit;
   const displayClassName = (
     name?: string,
     nameEn?: string,
@@ -1705,10 +1695,9 @@ const ModelMarketplace: React.FC = () => {
   const selectedVariantId = detail?.selectedVariantId;
   const selectedRoute = selectedModel && marketplaceVariants(selectedModel)[0];
   const [expandedPrice, setExpandedPrice] = useState<string | null>(null);
-  const [spotlight, setSpotlight] = useState(0);
   const [switching, setSwitching] = useState(false);
   const panel = searchParams.get('panel');
-  const showApi = panel === 'api' || (!panel && selectedModel && marketplaceVariants(selectedModel).length === 1);
+  const showApi = panel === 'api';
   const [visibleCount, setVisibleCount] = useState(MARKETPLACE_BATCH);
   const [mobileFilters, setMobileFilters] = useState(false);
   const listScrollY = useRef(0);
@@ -1801,7 +1790,7 @@ const ModelMarketplace: React.FC = () => {
   const setSelectedModel = (model: MarketplaceModel | null, panel?: 'api' | 'pricing') => {
     if (model && !selectedModel) {
       listScrollY.current = window.scrollY;
-      listTrigger.current = document.activeElement?.closest('.mp-card, .mp-spotlight')
+      listTrigger.current = document.activeElement?.closest('.mp-card')
         ? document.activeElement.id : '';
     }
     // Directory cards already represent one concrete, matched route.
@@ -1891,10 +1880,10 @@ const ModelMarketplace: React.FC = () => {
   };
 
   const siteName = settings?.site?.name || 'LAIAI';
-  const { symbol: currencySymbol, convert } = useDisplayCurrency();
+  const currencySymbol = catalogueSymbol(settings?.currency);
   const auxiliaryCurrencies = useMemo(() => {
     const list = settings?.currency?.auxiliary_currencies;
-    return Array.isArray(list) ? list.filter(c => c.enabled) : [];
+    return Array.isArray(list) ? list.filter(c => c.enabled && c.symbol && Number.isFinite(Number(c.exchange_rate)) && Number(c.exchange_rate) > 0) : [];
   }, [settings?.currency?.auxiliary_currencies]);
 
   useEffect(() => {
@@ -1992,7 +1981,10 @@ const ModelMarketplace: React.FC = () => {
     return result;
   }, [matchingModels, providers, selection, discountFilter, searchKeyword, sortBy]);
 
-  const highlights = useMemo(() => showcase(filteredModels.filter(m => !isModelUnavailable(m))), [filteredModels]);
+  const sections = useMemo(
+    () => catalogueSections(filteredModels, providers, types, sortBy, selectedType, visibleCount),
+    [filteredModels, providers, types, sortBy, selectedType, visibleCount],
+  );
 
   useEffect(() => {
     setExpandedPrice(null);
@@ -2096,16 +2088,12 @@ const ModelMarketplace: React.FC = () => {
     return tp('discount_percent_off', params);
   };
 
-  const formatPrice = (price: number | string | undefined | null, discountModel: MarketplaceModel) => {
+  const formatPrice = (price: number | string | undefined | null, discountModel: MarketplaceModel, digits: 4 | 6 = 6) => {
     if (price === undefined || price === null || price === '') return '-';
     const num = Number(price) * modelGroupRatio(discountModel, groupApplies ? activeGroupObj : undefined);
     if (!Number.isFinite(num)) return '—';
     const currency = auxiliaryCurrencies.find(curr => curr.code === selectedCurrencyCode);
-    const getRaw = (value: number) => {
-      if (currency) return currency.symbol + formatRate(value * currency.exchange_rate);
-      const display = convert(value);
-      return display === null ? '—' : currencySymbol + formatRate(Number(display));
-    };
+    const getRaw = (value: number) => marketplaceAmount(value, currencySymbol, digits, currency);
     const raw = getRaw(num);
 
     const effectiveDiscount = getEffectiveMarketplaceDiscount(discountModel);
@@ -2114,7 +2102,7 @@ const ModelMarketplace: React.FC = () => {
       const discountedRaw = getRaw(discountedNum);
       if (!showDiscount || effectiveDiscount >= 1 || discountedRaw === raw) return discountedRaw;
       return (
-        <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', maxWidth: '100%' }}>
+        <span className="mp-price-pair">
           <span className="mp-original-price" style={{
             textDecorationLine: 'line-through',
             textDecorationColor: c.text3,
@@ -2130,22 +2118,24 @@ const ModelMarketplace: React.FC = () => {
     return raw;
   };
 
-  const renderPriceGridTable = (title: string, items: { label: string, price: number | undefined | null, unit: string, showZero?: boolean }[], variant: any, discount?: number, discountLabel: string = tp('offpeak_discount_prefix'), subRate: number = 1) => {
+  const renderPriceGridTable = (title: string, items: { label: string, price: number | undefined | null, unit: string, showZero?: boolean, column?: number, resolution?: string }[], variant: any, discount?: number, discountLabel: string = tp('offpeak_discount_prefix'), subRate: number = 1) => {
     const validItems = items.filter(item => Number(item.price) > 0 || (item.showZero && item.price === 0));
-    if (!validItems || validItems.length === 0) return null;
+    if (!validItems.length) return null;
+    const resolutions = [...new Set(validItems.map(item => item.resolution).filter(Boolean))];
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, width: '100%', maxWidth: 560 }}>
+      <div className="mp-rate-block">
         {title && <div style={{ fontSize: 12, fontWeight: 600, color: c.text2, marginBottom: 1 }}>{title}</div>}
         <div className="mp-detail-rates">
           {validItems.map((item, idx) => (
-            <div key={idx} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', fontSize: 12, padding: '1px 0', gap: 4 }}>
-              <span style={{ color: c.text3, whiteSpace: 'normal' }} title={item.label}>{item.label}:</span>
-              <span style={{ color: c.text1, fontWeight: 600, flexShrink: 0 }}>
+            <div key={idx} className="mp-rate-cell" data-column={item.column}
+              style={item.resolution ? { '--mp-row': resolutions.indexOf(item.resolution) + 1 } as React.CSSProperties : undefined}>
+              <span title={item.label}>{item.label}:</span>
+              <strong>
                 {item.unit === tp('unit_multiplier')
-                  ? formatRate(Number(item.price))
+                  ? Number(item.price).toFixed(2)
                   : formatPrice(Number(item.price) * subRate, variant)}
-                <span style={{ fontSize: 11, fontWeight: 400, marginLeft: 2, color: c.text3 }}>{rateUnit(item.unit)}</span>
-              </span>
+                <small>{item.unit}</small>
+              </strong>
             </div>
           ))}
         </div>
@@ -2176,7 +2166,7 @@ const ModelMarketplace: React.FC = () => {
   const extraImageItem = (billing: Record<string, unknown>, ext: Record<string, unknown>) => {
     const extra = extraImagePrice(billing, ext);
     return extra && {
-      label: tp('extra_input_image_from_n', { n: extra.start }), unit: tp('unit_per_image'), price: extra.price,
+      freeCount: extra.start - 1, label: tp('extra_input_image_from_n', { n: extra.start }), unit: tp('unit_per_image'), price: extra.price,
     };
   };
 
@@ -2190,21 +2180,23 @@ const ModelMarketplace: React.FC = () => {
     const tiers = usesPricingTiers(billing_rule) ? safeParseJson(pricing_tiers, []) : [];
 
     const priceLine = (label: string, amount: React.ReactNode, unit: string) => (
-      <span className="mp-rate" data-unit={unit}>
+      <span className="mp-rate">
         {label && <span>{label}</span>}
-        <strong>{amount}<small>{rateUnit(unit)}</small></strong>
+        <strong>{amount}<small>{unit}</small></strong>
       </span>
     );
 
     const freeBadge = <span className="mp-deal">{tp('free')}</span>;
 
     const priceItems: React.ReactNode[] = [];
-    let extra = extraImageItem(billing, ext);
+    let extra: ReturnType<typeof searchPriceItem> | null = extraImageItem(billing, ext);
+    const cardAmount = (value: number) => formatPrice(value, model, 4);
+    const startLabel = featured ? '' : tp('starts_at') + ':';
 
     const pushMinPrice = (rates: (number | undefined | null)[], unit: string) => {
       const activeRates = rates.map(r => Number(r)).filter(r => !isNaN(r) && r > 0);
       if (activeRates.length > 0) {
-        priceItems.push(priceLine(tp('starts_at'), formatPrice(Math.min(...activeRates), model), unit));
+        priceItems.push(priceLine(startLabel, cardAmount(Math.min(...activeRates)), unit));
       }
     };
 
@@ -2212,12 +2204,8 @@ const ModelMarketplace: React.FC = () => {
       const quote = tokenPricing(billing, ext, tiers);
       if (quote.disabled) return <span>{tp('gpt_billing_disabled')}</span>;
       if (quote.free) return freeBadge;
-      for (const { label, min, max } of quote.summary) {
-        const range = min !== max && (label !== 'starts_at' || min === 0);
-        const amount = range
-          ? <>{formatPrice(min, model)} – {formatPrice(max, model)}</>
-          : formatPrice(min, model);
-        priceItems.push(priceLine(tp(label), amount, '/1M'));
+      for (const { label, price } of tokenCardPrices(quote)) {
+        priceItems.push(priceLine(label === 'starts_at' ? startLabel : tp(label), cardAmount(price), '/1M'));
       }
       if (quote.searchRate) extra = searchPriceItem(quote.searchRate);
     } else if (billing_type === 'requests') {
@@ -2260,7 +2248,7 @@ const ModelMarketplace: React.FC = () => {
       }
       else if (billing_rule === 'fal_ref_video') {
         for (const item of falPriceItems(Number(duration_rate), ext)) {
-          priceItems.push(priceLine(item.label, formatPrice(item.price, model), item.unit));
+          priceItems.push(priceLine(item.label, cardAmount(item.price), item.unit));
         }
       }
     }
@@ -2268,20 +2256,19 @@ const ModelMarketplace: React.FC = () => {
     const baseRate = billing_type === 'requests' ? fixed_rate : billing_type === 'duration' ? duration_rate : null;
     if (!priceItems.length && Number(baseRate) > 0) {
       const unit = billing_type === 'requests' ? tp(requestUnitKey(billing_rule)) : resolveDurationUnit(billing_rule, ext);
-      priceItems.push(priceLine('', formatPrice(baseRate, model), unit));
+      priceItems.push(priceLine('', cardAmount(Number(baseRate)), unit));
     }
-    // Keep a different billing unit visible even in the compact two-price view.
-    const extraLine = extra && priceLine(extra.label, formatPrice(extra.price, model), extra.unit);
-    if (extraLine) priceItems.push(extraLine);
+    // Conditional charges belong to the full price breakdown. If there is no
+    // base price, keep the only charge here rather than advertising it as free.
+    if (!priceItems.length && extra) priceItems.push(priceLine(extra.label, cardAmount(extra.price), extra.unit));
     if (!priceItems.length && baseRate != null && baseRate !== '' && Number(baseRate) === 0) return freeBadge;
 
     if (priceItems.length > 0) {
       const visibleItems = priceItems.slice(0, featured ? 2 : 3);
-      if (extraLine && !visibleItems.includes(extraLine)) visibleItems.push(extraLine);
       const hasMore = priceItems.length > visibleItems.length;
       
       return (
-        <div className="mp-prices" data-summary={featured}>
+        <div className="mp-prices">
           {visibleItems.map((item, idx) => (
              <div key={idx} style={{ maxWidth: '100%', lineHeight: 1.5 }}>{item}</div>
           ))}
@@ -2300,9 +2287,9 @@ const ModelMarketplace: React.FC = () => {
     const ext = safeParseJson(model.billing?.extended_config);
     if (ext?.enable_time_multipliers !== true || !Array.isArray(ext.time_multipliers) || !ext.time_multipliers.length) return null;
     return (
-      <Tooltip trigger={['hover', 'focus', 'click']} title={() => <BillingSchedule ext={ext} brief />}>
+      <Tooltip destroyOnHidden trigger={['hover', 'focus', 'click']} title={() => <BillingSchedule ext={ext} brief />}>
         <button type="button" className="mp-schedule-toggle" aria-label={tp('time_multiplier') + ' · ' + model.model_id}>
-          <Clock size={12} aria-hidden />{tp('time_multiplier')}
+          <Clock size={12} aria-hidden />{tp('offpeak_discount')}
         </button>
       </Tooltip>
     );
@@ -2349,15 +2336,18 @@ const ModelMarketplace: React.FC = () => {
           {quote.sections.map(({ rows, limit }, index) => {
             let title = br === 'kimi_chat' ? tp('kimi_chat_rates') : br === 'claude' ? tp('claude_rates') : '';
             if (limit) {
-              const input = limit.input > 0 ? '≤' + formatDecimal(limit.input) + 'K' : tp('unlimited');
-              title = tp('tier') + ' ' + (index + 1) + ' · ' + tp('input') + ' ' + input;
-              if (limit.output > 0) title += ' · ' + tp('output') + ' ≤' + formatDecimal(limit.output) + 'K';
+              const input = limit.input > 0 ? '≤' + formatDecimal(limit.input) + 'k' : tp('unlimited');
+              title = tp('tier') + ' ' + (index + 1) + ': ' + tp('input') + ' ' + input;
+              if (limit.output > 0) title += ' | ' + tp('output') + ' ≤' + formatDecimal(limit.output) + 'k';
             }
-            const items = rows.map(({ label, price, resolution, when, compact }) => {
+            const items = rows.map(row => {
+              const { price, resolution, when, compact } = row;
               const context = resolution ? billingLabel(resolution) : when ? tp(when) : '';
+              const label = tp(tokenDetailLabel(row, !!limit));
               return {
-                label: context ? context + ' (' + tp(label) + ')' : tp(label),
+                label: context ? context + ' (' + label + ')' : label,
                 price, unit: '/ 1M',
+                resolution, column: resolution ? (row.label === 'with_input_video' ? 1 : 2) : undefined,
                 showZero: !!limit || br === 'multimodal' || br === 'gpt_billing' || compact === 'starts_at',
               };
             });
@@ -2392,7 +2382,7 @@ const ModelMarketplace: React.FC = () => {
           const limit = ['zh', 'zh-TW', 'ja', 'ko'].includes(uiLang)
             ? `${tier.max_pixels_wan}${tp('ten_thousand_suffix')}`
             : (Number(tier.max_pixels_wan) * 10000).toLocaleString(locale);
-          label = `${tp('output_total_pixels')} ≤ ${limit}`;
+          label = `${tp('output_total_pixels')} <= ${limit}`;
         }
         if (tier.quality_pricing) {
           items.push({ label: `${label} (${tp('quality_low')})`, price: tier.rate_low, unit });
@@ -2413,8 +2403,15 @@ const ModelMarketplace: React.FC = () => {
         }
       });
       if (items.some(item => Number(item.price) > 0)) {
-        if (extra) items.push(extra);
-        return renderPriceGridTable(isDuration ? tp('duration_by_resolution') : '', items, variant, undefined, undefined, subRate);
+        return (
+          <>
+            {extra && <div className="mp-free-images">
+              {tp('free_images_then_extra', { n: extra.freeCount })}
+              {formatPrice(extra.price * subRate, variant)}{extra.unit}
+            </div>}
+            {renderPriceGridTable(isDuration ? tp('duration_by_resolution') : '', items, variant, undefined, undefined, subRate)}
+          </>
+        );
       }
     }
 
@@ -2648,9 +2645,9 @@ const ModelMarketplace: React.FC = () => {
 
   const showModelsSkeleton = loading && groupedModels.length === 0 && !forbidden;
 
-  const renderModel = (model: MarketplaceModel, index: number, list = false) => {
+  const renderModel = (model: MarketplaceModel, index: number, list = false, directory = false) => {
     const billing = model.billing_invalid ? null : model.billing;
-    const modelTitle = model.name || model.original_id || model.model_id;
+    const modelTitle = model.original_id || model.name || model.model_id;
     const description = localizedModelDescription(model);
     const route = marketplaceVariants(model)[0];
     const copyId = route.model_id;
@@ -2666,14 +2663,13 @@ const ModelMarketplace: React.FC = () => {
     const icon = lobeIconSrc(route.logo || model.logo, route.provider_logo, modelBrand(route));
     const type = displayClassName(model.type_name, model.type_name_en, model.type_name);
     const provider = displayClassName(model.provider_name, model.provider_name_en, model.provider_name);
-    const flags = (
+    const priceFlags = (
       <>
         {showDiscount && discount !== null && (
           <span className={discount < 1 ? 'mp-deal' : 'mp-rate-label'}>{formatMarketplaceDiscountBadgeText(discount)}</span>
         )}
         {isNewModel(model) && <span className="mp-deal">{tp('new_badge')}</span>}
         {isModelUnavailable(model) && <span className="mp-offline">{tp('unavailable')}</span>}
-        {billing && renderScheduleBadge(route)}
       </>
     );
 
@@ -2681,7 +2677,7 @@ const ModelMarketplace: React.FC = () => {
       <article
         key={copyId || model.id || model.mid}
         className="mp-card"
-        style={{ animationDelay: index < 9 ? `${index * 18}ms` : '0ms' }}
+        style={directory ? undefined : { animationDelay: index < 9 ? `${index * 18}ms` : '0ms' }}
       >
         <div className="mp-identity">
           <div className="mp-card-logo">
@@ -2691,38 +2687,37 @@ const ModelMarketplace: React.FC = () => {
             <h3>
               <button type="button" id={'mp-route-' + copyId}
                 onClick={() => setSelectedModel(model, selectedModel ? 'pricing' : undefined)} title={modelTitle}>
-                <span>{!phone && provider && <small>{provider} / </small>}{modelTitle}</span>
+                <span>{!directory && !phone && provider && <small>{provider} / </small>}{modelTitle}</span>
               </button>
             </h3>
-            <div className={phone ? 'mp-model-meta' : 'mp-model-id'}>
-              {phone ? (
-                <>
-                  <span>{[provider, type].filter(Boolean).join(' · ')}</span>
-                  {flags}
-                </>
+            <div className="mp-model-id">
+              {(model.variant_count || 0) > 1 ? (
+                <span>{tp('model_id_count', { count: model.variant_count })}</span>
               ) : (
                 <>
                   <code title={copyId}>{copyId}</code>
                   {copyId && <CopyModelIdButton modelId={copyId} />}
                 </>
               )}
-              {model.variant_count != null && model.variant_count > 1 && <span>+{model.variant_count - 1}</span>}
             </div>
           </div>
-          {phone && copyId && <CopyModelIdButton modelId={copyId} />}
         </div>
-        {description && <p className="mp-card-intro" title={description}>{description}</p>}
-        {!phone && (
+        {!directory && description && <p className="mp-card-intro" title={description}>{description}</p>}
+        {(!phone || !list) && (
           <div className="mp-model-meta">
-            {type && <span className="mp-type-title">{getTypeIcon(model.type_name)}{type}</span>}
-            {billingLabel && <span>{billingLabel}</span>}
-            {model.context_length != null && model.context_length > 0 && <span>{tp('context_window')} {model.context_length.toLocaleString(locale)}</span>}
-            {list && model.created_at && <span>{tp('listed_on')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>}
-            {flags}
-            <ModelFormats {...modelModalities(route)} />
+            <span className="mp-type-title">
+              {type && getTypeIcon(model.type_name)}
+              {[type, billingLabel].filter(Boolean).join(' · ')}
+            </span>
+            {billing && renderScheduleBadge(route)}
+            {list && model.created_at && <span>{tp('updated_at')} {formatApiDateTime(model.created_at, 'YYYY-MM-DD')}</span>}
+            {!directory && <ModelFormats {...modelModalities(route)} />}
           </div>
         )}
-        <div className="mp-card-pricing">{renderCardPrice(route, phone || !list) || '—'}</div>
+        <div className="mp-card-pricing">
+          {renderCardPrice(route, !list) || '—'}
+          <div className="mp-price-flags">{priceFlags}</div>
+        </div>
         {list && (
           <div className="mp-row-actions">
             <button type="button" id={'mp-open-api-' + copyId} aria-label={tp('model_api') + ' · ' + copyId}
@@ -2743,6 +2738,55 @@ const ModelMarketplace: React.FC = () => {
         )}
       </article>
     );
+  };
+
+  const renderSections = () => {
+    const list = viewMode === 'list';
+    return sections.map(({ brand, type, total, categories, groups }) => {
+      const label = brand || type!;
+      const name = displayClassName(label.name, label.name_en, tp(brand ? 'unknown_provider' : 'other_category'));
+      return (
+        <section className="mp-section" key={(brand ? 'brand-' : 'category-') + (label.id ?? label.name)}>
+          <div className="mp-section-head">
+            {brand
+              ? brand.logo
+                ? <MarketplaceIcon src={lobeIconSrc(brand.logo, null, brand.name_en || name)} size={18} />
+                : <Store size={18} aria-hidden />
+              : getTypeIcon(label.name)}
+            <h2>{name}</h2>
+            <small>{total} {tp('kinds')}</small>
+            {brand && brand.id != null && categories.length > 1 && (
+              <div className="mp-section-types">
+                {categories.map(({ type, total }) => {
+                  if (type.id == null) return null;
+                  const text = displayClassName(type.name, type.name_en, type.name) + ' (' + total + ')';
+                  return (
+                    <button type="button" key={type.id} title={text} aria-label={name + ' · ' + text}
+                      onClick={() => patchMarketplaceParams({ tab: 'models', type: type.id, provider: brand.id, closeModel: true })}>
+                      {getTypeIcon(type.name)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {groups.map(group => (
+            <div className="mp-subsection" key={group.type?.id ?? group.type?.name ?? 'all'}>
+              {group.type && (
+                <div className="mp-subsection-head">
+                  {getTypeIcon(group.type.name)}
+                  <h3>{displayClassName(group.type.name, group.type.name_en)}</h3>
+                  <small>{group.total} {tp('kinds')}</small>
+                </div>
+              )}
+              <div className={list ? 'mp-list' : 'mp-grid'}>
+                {group.items.map((item, index) => renderModel(item, index, list, true))}
+              </div>
+            </div>
+          ))}
+        </section>
+      );
+    });
   };
 
   const selectedProviderItem = providers.find(p => String(p.id) === String(selectedProvider));
@@ -2775,12 +2819,6 @@ const ModelMarketplace: React.FC = () => {
   const filters = (
     <div className="mp-filters">
       <section>
-        <div className="mp-category-title">
-          <h2>{tp('category')}</h2>
-          <button type="button" onClick={toggleFilters} title={filterLabel} aria-label={filterLabel} aria-expanded>
-            <PanelLeft size={17} />
-          </button>
-        </div>
         <button type="button" aria-pressed={selectedType === null} onClick={handleNavAllModels}>
           <Boxes size={17} /><span>{tp('all_models')}</span><small>{counts.all}</small>
         </button>
@@ -2792,16 +2830,13 @@ const ModelMarketplace: React.FC = () => {
           </button>
         ))}
       </section>
-      {formatOptions}
     </div>
   );
 
   const providerOptions = (
     <>
-      <button type="button" aria-pressed={selectedProvider === null}
-        onClick={() => patchMarketplaceParams({ provider: null })}>
-        {_t('common.all')}
-      </button>
+      {compact && <button type="button" aria-pressed={selectedProvider === null}
+        onClick={() => patchMarketplaceParams({ provider: null })}>{_t('common.all')}</button>}
       {providers.filter(provider => !compact || counts.providers[provider.id] || provider === selectedProviderItem).map(provider => (
         <button
           type="button"
@@ -2875,6 +2910,7 @@ const ModelMarketplace: React.FC = () => {
         {tp('discount_display')}
         <Switch aria-label={tp('discount_display')} checked={showDiscount} onChange={setDiscountDisplay} />
       </label>
+      {!compact && <div className="mp-filters">{formatOptions}</div>}
       {auxiliaryCurrencies.length > 0 && (
         <Dropdown
           menu={{
@@ -2902,7 +2938,7 @@ const ModelMarketplace: React.FC = () => {
 
   const views = (
     <div className="mp-views">
-      {(['grid', 'list'] as const).map(mode => (
+      {(compact ? ['grid', 'list'] as const : ['list', 'grid'] as const).map(mode => (
         <button
           key={mode}
           type="button"
@@ -2919,32 +2955,17 @@ const ModelMarketplace: React.FC = () => {
     </div>
   );
 
+  const sidebarToggle = !compact && (
+    <button type="button" className="mp-tool mp-filter-toggle" title={filterLabel} aria-label={filterLabel}
+      aria-expanded={!collapsed} onClick={toggleFilters}>
+      <PanelLeft size={17} />
+    </button>
+  );
   const toolbar = (
     <>
       <div className="mp-toolbar">
-        {collapsed && (
-          <button type="button" className="mp-tool mp-filter-toggle" title={filterLabel} aria-label={filterLabel}
-            aria-expanded={false} onClick={toggleFilters}>
-            <PanelLeft size={17} />
-          </button>
-        )}
+        {sidebarToggle}
         {search}
-        {groups.length > 0 && (
-          <Dropdown trigger={['click']} menu={{
-            selectable: true, selectedKeys: [selectedGroup],
-            items: [
-              { key: 'all', label: tp('group') + ' · ' + _t('common.all') + ' (' + counts.anyGroup + ')' },
-              ...groups.map(g => ({ key: g.name, label: localizedGroupName(g) + '  ' + g.ratio_num + '×  (' + counts.groups[g.name] + ')' })),
-            ],
-            onClick: ({ key }) => patchMarketplaceParams({ group: key === 'all' ? null : key }),
-          }}>
-            <button type="button" className="mp-tool mp-group" aria-pressed={!!activeGroupObj}
-              aria-label={activeGroupObj ? tp('group') + ' · ' + localizedGroupName(activeGroupObj) : tp('group')}>
-              <span>{activeGroupObj ? localizedGroupName(activeGroupObj) + ' ' + activeGroupRatio + '×' : tp('group')}</span>
-              <ChevronDown size={14} />
-            </button>
-          </Dropdown>
-        )}
         {offers}
         <div className="mp-tools">
           {views}
@@ -2972,13 +2993,29 @@ const ModelMarketplace: React.FC = () => {
           {notices}
         </div>
       </div>
-      {providers.length > 0 && (
-        <div className="mp-facets">
+      <div className="mp-facets">
+        {groups.length > 0 && (
+          <MarketplaceFacet label={tp('group')} selected={selectedGroup}>
+            <button type="button" aria-pressed={selectedGroup === 'all'}
+              onClick={() => patchMarketplaceParams({ group: null })}>
+              {tp('all_groups')} <small>{counts.anyGroup}</small>
+            </button>
+            {groups.map(group => (
+              <button type="button" key={group.name} aria-pressed={activeGroupObj === group}
+                onClick={() => patchMarketplaceParams({ group: activeGroupObj === group ? null : group.name })}>
+                {localizedGroupName(group)}
+                <span>{group.ratio_num}×</span>
+                <small>{counts.groups[group.name]}</small>
+              </button>
+            ))}
+          </MarketplaceFacet>
+        )}
+        {providers.length > 0 && (
           <MarketplaceFacet label={tp('provider')} selected={selectedProvider}>
             {providerOptions}
           </MarketplaceFacet>
-        </div>
-      )}
+        )}
+      </div>
     </>
   );
 
@@ -3084,7 +3121,7 @@ const ModelMarketplace: React.FC = () => {
           {tp('special_discount')}<X size={13} />
         </button>
       )}
-      {activeGroupObj && (compact || collapsed) && (
+      {activeGroupObj && compact && (
         <button type="button" aria-pressed="true" onClick={() => patchMarketplaceParams({ group: null })}>
           {localizedGroupName(activeGroupObj)} {activeGroupRatio}×<X size={13} />
         </button>
@@ -3102,14 +3139,20 @@ const ModelMarketplace: React.FC = () => {
       {(!compact || hiddenFilters > 1) && <button className="mp-reset" type="button" onClick={clearFilters}>{tp('clear_all_filters')}</button>}
     </div>
   );
+  const directoryLayout = (content: React.ReactNode) => (
+    <div className={!compact && !collapsed ? 'mp-layout has-filters' : 'mp-layout'}>
+      {!compact && !collapsed && <aside className="mp-sidebar" aria-label={filterLabel}>{filters}</aside>}
+      <div className="mp-results">{content}</div>
+    </div>
+  );
   const browsing = activeView === 'models' && !selectedModel && !loadError && !forbidden;
 
   return (
-    <PortalLayout activeKey="models" hasInlineSearch={compact && browsing}>
+    <PortalLayout activeKey="models" hasInlineSearch={browsing}>
       <div className="mp-catalog">
         <div className="mp-wrap">
-          <div className={selectedModel ? 'mp-heading is-detail' : 'mp-heading'}>
-            {!selectedModel && (
+          {!selectedModel && (
+            <div className="mp-heading">
               <h1>
                 {tp('page_title')}{' '}
                 {compact && browsing && !loading && (
@@ -3118,19 +3161,19 @@ const ModelMarketplace: React.FC = () => {
                   </sup>
                 )}
               </h1>
-            )}
-            {!selectedModel && trendingConfig?.enabled === true && (
-              <nav className="mp-tabs" aria-label={tp('browse')}>
-                <button type="button" aria-pressed={activeView === 'trending'} onClick={handleNavTrending}>
-                  {tp('trending_recommendations')}
-                </button>
-                <button type="button" aria-pressed={activeView === 'models'} onClick={handleNavAllModels}>
-                  {tp('all_models')}
-                </button>
-              </nav>
-            )}
-            {(compact || !browsing) && notices}
-          </div>
+              {trendingConfig?.enabled === true && (
+                <nav className="mp-tabs" aria-label={tp('browse')}>
+                  <button type="button" aria-pressed={activeView === 'trending'} onClick={handleNavTrending}>
+                    {tp('trending_recommendations')}
+                  </button>
+                  <button type="button" aria-pressed={activeView === 'models'} onClick={handleNavAllModels}>
+                    {tp('all_models')}
+                  </button>
+                </nav>
+              )}
+              {(compact || !browsing) && notices}
+            </div>
+          )}
           {showModelsSkeleton ? (
             <MarketplaceModelsSkeleton isGrid={viewMode === 'grid'} isXs={!!screens.xs} />
           ) : loadError ? (
@@ -3155,18 +3198,23 @@ const ModelMarketplace: React.FC = () => {
                 <code>{modelParam}</code>
                 <Button onClick={() => setSelectedModel(null)}>{tp('back_list')}</Button>
               </div>
-            ) : selectedModel && selectedRoute ? (
-              <>
+            ) : selectedModel && selectedRoute ? directoryLayout(
               <div className="mp-detail">
-                <button type="button" className="mp-back" onClick={() => setSelectedModel(null)}>
-                  <ArrowLeftOutlined />{tp('back_list')}
-                </button>
+                <nav className="mp-breadcrumb" aria-label={tp('model_details')}>
+                  {sidebarToggle}
+                  <button type="button" className="mp-back" onClick={() => setSelectedModel(null)}>
+                    <ArrowLeftOutlined />{tp('back_list')}
+                  </button>
+                  <button type="button" className="mp-crumb" onClick={() => setSelectedModel(null)}>{tp('page_title')}</button>
+                  <span aria-hidden="true">/</span>
+                  <span aria-current="page">{selectedModel.original_id || selectedRoute.name || selectedRoute.model_id}</span>
+                  {notices}
+                </nav>
                 <ModelSummary
                   model={selectedModel}
                   groups={groups.filter(g => selectedRoute.groups?.includes(g.name))
                     .map(g => localizedGroupName(g) + (groupApplies && g.name === selectedGroup ? ' · ' + modelGroupRatio(selectedRoute, g) + '×' : ''))}
                   displayName={displayClassName}
-                  price={renderCardPrice(selectedRoute)}
                   description={localizedModelDescription(selectedRoute) || localizedModelDescription(selectedModel)}
                   switcher={choices.length > 1 && (
                     <button type="button" className="mp-change" aria-haspopup="dialog" onClick={() => setSwitching(true)}>
@@ -3225,7 +3273,7 @@ const ModelMarketplace: React.FC = () => {
                       <table className="responsive-table">
                         <thead>
                           <tr>
-                            <th scope="col">{tp('model_id')}</th>
+                            <th scope="col">{tp('provider_col')}</th>
                             <th scope="col">{tp('billing_type_col', 'Billing Type')}</th>
                             <th scope="col">{tp('price_details_col', '价格明细')}</th>
                           </tr>
@@ -3241,15 +3289,16 @@ const ModelMarketplace: React.FC = () => {
                                 className={selected ? 'mp-selected-variant' : undefined}
                                 aria-current={selected || undefined}
                               >
-                                <td data-label={tp('model_id')}>
+                                <td data-label={tp('provider_col')}>
                                   <div>
                                     <div className="mp-model-id">
+                                      <span>{tp('model_id')}:</span>
                                       <code>{variant.model_id}</code>
                                       {variant.model_id && <CopyModelIdButton modelId={variant.model_id} />}
                                     </div>
                                     {(() => {
                                       const desc = localizedModelDescription(variant);
-                                      if (!desc || desc === localizedModelDescription(selectedModel)) return null;
+                                      if (!desc) return null;
                                       return (
                                         <div style={{ fontSize: 13, color: c.text2, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
                                           {desc}
@@ -3259,7 +3308,7 @@ const ModelMarketplace: React.FC = () => {
                                   </div>
                                 </td>
                                 <td data-label={tp('billing_type_col', 'Billing Type')}>
-                                  {billing ? getBillingLabel(billing, tp) : tp('unconfigured', 'Unconfigured')}
+                                  {billing ? <span className="mp-rate-label">{getBillingLabel(billing, tp)}</span> : tp('unconfigured', 'Unconfigured')}
                                 </td>
                                 <td data-label={tp('price_details_col', '价格明细')}>
                                   {renderUniversalPriceDetails(variant)}
@@ -3273,16 +3322,15 @@ const ModelMarketplace: React.FC = () => {
                   </div>
                   )}
                 </section>
+                {related.length > 0 && (
+                  <details className="mp-topic mp-related">
+                    <summary>{tp('related_models')}</summary>
+                    <div className="mp-grid">
+                      {related.map((item, index) => renderModel(item, index))}
+                    </div>
+                  </details>
+                )}
               </div>
-              {related.length > 0 && (
-                <section className="mp-topic mp-related">
-                  <h2>{tp('related_models')}</h2>
-                  <div className="mp-grid">
-                    {related.map((item, index) => renderModel(item, index))}
-                  </div>
-                </section>
-              )}
-              </>
             ) : activeView === 'trending' ? (
               <div style={{ flex: 1, minWidth: 0, height: '100%' }}>
                 <TrendingPage
@@ -3324,49 +3372,24 @@ const ModelMarketplace: React.FC = () => {
                   }}
                 />
               </div>
-            ) : (
-              <div className={screens.lg && !collapsed ? 'mp-layout has-filters' : 'mp-layout'}>
-                {screens.lg && !collapsed && <aside className="mp-sidebar" aria-label={filterLabel}>{filters}</aside>}
-                <div className="mp-results">
-                  {!compact && !hasActiveFilters && highlights.length > 0 && (
-                    <ModelSpotlight index={spotlight} setIndex={setSpotlight} entries={highlights} onSelect={setSelectedModel} render={m => {
-                      const name = m.name || m.original_id || m.model_id;
-                      return {
-                        name, description: localizedModelDescription(m),
-                        prices: renderCardPrice(m, true),
-                        meta: <>
-                          <MarketplaceIcon src={lobeIconSrc(m.logo, m.provider_logo, modelBrand(m))} size={21} />
-                          {displayClassName(m.provider_name, m.provider_name_en, '')}
-                          <i />{displayClassName(m.type_name, m.type_name_en, '')}
-                        </>,
-                      };
-                    }} />
-                  )}
-                  {compact ? compactToolbar : toolbar}
-                  {activeOptions}
-                  {filteredModels.length > 0 ? (
-                    <>
-                      <div className={viewMode === 'grid' ? 'mp-grid' : 'mp-list'}>
-                        {viewMode === 'list' && (
-                          <div className="mp-list-head">
-                            <span>{tp('model_id')}</span><span>{tp('billing_type_col')}</span>
-                            <span>{tp('price_details_col')}</span><span>{tp('model_api')}</span>
-                          </div>
-                        )}
-                        {filteredModels.slice(0, visibleCount).map((model, index) => renderModel(model, index, viewMode === 'list'))}
-                      </div>
-                      {visibleCount < filteredModels.length && <div ref={loadMoreRef} style={{ height: 48 }} />}
-                    </>
-                  ) : (
-                    <div className="mp-empty">
-                      <Search size={30} strokeWidth={1.45} />
-                      <h2>{hasActiveFilters ? tp('no_matching_models') : tp('no_models')}</h2>
-                      <p>{hasActiveFilters ? tp('adjust_filters_hint') : tp('no_models_hint')}</p>
-                      {hasActiveFilters && <Button onClick={clearFilters}>{tp('clear_all_filters')}</Button>}
-                    </div>
-                  )}
-                </div>
-              </div>
+            ) : directoryLayout(
+              <>
+                {compact ? compactToolbar : toolbar}
+                {activeOptions}
+                {filteredModels.length > 0 ? (
+                  <>
+                    {renderSections()}
+                    {visibleCount < filteredModels.length && <div ref={loadMoreRef} style={{ height: 48 }} />}
+                  </>
+                ) : (
+                  <div className="mp-empty">
+                    <Search size={30} strokeWidth={1.45} />
+                    <h2>{hasActiveFilters ? tp('no_matching_models') : tp('no_models')}</h2>
+                    <p>{hasActiveFilters ? tp('adjust_filters_hint') : tp('no_models_hint')}</p>
+                    {hasActiveFilters && <Button onClick={clearFilters}>{tp('clear_all_filters')}</Button>}
+                  </div>
+                )}
+              </>
             )}
         </div>
       </div>
