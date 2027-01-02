@@ -92,8 +92,11 @@ html.portal-editorial-active.dark,
   box-shadow: var(--ed-shadow-nav);
   border-color: var(--ui-line);
 }
-.ed-nav .ed-btn-icon {
+.ed-nav .ed-btn-icon,
+.ed-search-space {
   min-width: 36px;
+}
+.ed-nav .ed-btn-icon {
   padding: 0 8px;
   border-color: transparent;
 }
@@ -175,7 +178,7 @@ html.portal-editorial-active.dark,
   .ed-nav-link:hover::after { transform: translate(-50%,0); }
 }
 .ed-account-links { gap: 18px; }
-.ed-nav-actions > button + .ed-account-links {
+.ed-nav-actions > :is(button, .ed-search-space) + .ed-account-links {
   margin-left: 8px;
   padding-left: 22px;
   background: linear-gradient(var(--ui-border),var(--ui-border)) no-repeat left center / 1px 16px;
@@ -362,19 +365,23 @@ html.portal-editorial-active.dark,
 .ed-nav-wrap { height: var(--nav-size); flex: none; }
 .ed-nav { box-sizing: border-box; border-bottom: 1px solid transparent; }
 .ed-nav-wrap:not(.is-scrolled) .ed-nav { border-color: var(--ui-border); }
-/* Keep the search slot in the flex layout even when the cover has its own search. */
+/* Keep desktop links aligned when search moves into the page. */
 .ed-nav .ed-find-trigger[data-covered=true] { visibility: hidden; opacity: 0; }
 @media(min-width:1120px) and (prefers-reduced-motion: no-preference) {
   /* Animate the plate only. The sticky box, links and document origin must
      stay fixed so scroll anchoring can't reverse the compact transition. */
-  [data-gateway=true] > .ed-nav-wrap {
-    background: transparent;
+  [data-floating-nav=true] > .ed-nav-wrap {
     border: 0;
     box-shadow: none;
+  }
+  /* Only the cover may show through beside the floating navigation.
+     Keep wide price cards and document tables below the header. */
+  [data-page="home"] > .ed-nav-wrap {
+    background: transparent;
     pointer-events: none;
   }
-  [data-gateway=true] .ed-nav { pointer-events: auto; }
-  [data-gateway=true] .ed-nav::before {
+  [data-page="home"] .ed-nav { pointer-events: auto; }
+  [data-floating-nav=true] .ed-nav::before {
     content: '';
     position: absolute;
     z-index: -1;
@@ -385,7 +392,7 @@ html.portal-editorial-active.dark,
     transition: inset .32s var(--ed-ease), border-radius .32s var(--ed-ease),
       border-color .25s, box-shadow .24s, background-color .24s;
   }
-  [data-gateway=true] .is-scrolled .ed-nav::before {
+  [data-floating-nav=true] .is-scrolled .ed-nav::before {
     inset: 5px -16px;
     background: color-mix(in srgb, var(--ui-canvas) 95%, transparent);
     backdrop-filter: blur(16px);
@@ -395,9 +402,9 @@ html.portal-editorial-active.dark,
   }
 }
 
-/* The catalogue and documentation align their mastheads to the outer rails. */
+/* Only the footer follows the catalogue and documentation rails. */
 @media (min-width: 768px) {
-  :is([data-page="models"], [data-page="docs"]) :is(.ed-nav, .ed-footer-row) {
+  :is([data-page="models"], [data-page="docs"]) .ed-footer-row {
     width: auto;
     margin-inline: clamp(16px, 1.5vw, 32px);
   }

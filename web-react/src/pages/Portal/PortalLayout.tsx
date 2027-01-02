@@ -50,6 +50,7 @@ export function PortalLayout({ activeKey, title, hasInlineSearch, children }: Po
   const legalSuffix = lang.startsWith('zh') ? '.html' : '_en.html';
   const onCover = activeKey === 'home' && !scrolled;
   const isDocs = activeKey === 'docs';
+  const floatingNav = activeKey === 'home' || activeKey === 'models' || isDocs;
 
   useLayoutEffect(() => {
     if (navigation === 'PUSH' && !hash) window.scrollTo({ top: 0, behavior: 'instant' });
@@ -146,13 +147,15 @@ export function PortalLayout({ activeKey, title, hasInlineSearch, children }: Po
 
   return (
     <PortalCurrency.Provider value={symbol}>
-    <div className="portal-editorial-shell" data-gateway={activeKey === 'home'} data-page={activeKey}>
+    <div className="portal-editorial-shell" data-page={activeKey} data-floating-nav={floatingNav}>
       <div className={scrolled ? 'ed-nav-wrap is-scrolled' : 'ed-nav-wrap'}>
         <header className="ed-nav">
           {brand}
           {wideMenu && links}
           <div className="ed-nav-actions">
-            {!hasInlineSearch && (
+            {hasInlineSearch ? (
+              wideMenu && <span className="ed-search-space" aria-hidden="true" />
+            ) : (
               <button type="button" aria-label={copy.nav.searchTrigger}
                 aria-keyshortcuts={isDocs ? undefined : 'Meta+k Control+k'}
                 title={copy.nav.searchTrigger} onClick={() => setSearchOpen(true)}
