@@ -30,6 +30,41 @@ class ScopeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             web.web_only(paths[1:])
 
+    def test_expected_role_hashes_use_the_same_override_as_split_rollout(self):
+        # 0029 starts the four replicas in verification-only mode. The
+        # checked-in default for a new, empty Compose stack is different.
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Mock()
+            release = web.WebRelease(Path(directory), TARGET, tools)
+            release.op.dc.return_value = "core core-hash\ncore-admin admin-hash\ncore-worker worker-hash\ncaddy edge-hash"
+            self.assertEqual(release.compose_hashes(), {
+                "core": "core-hash", "core-admin": "admin-hash",
+                "core-worker": "worker-hash", "caddy": "edge-hash",
+            })
+            release.op.dc.assert_called_once_with(
+                "config", "--hash=*", env={"LAIAI_MIGRATION_MODE": "verify"})
+
+    def test_runtime_mode_and_other_configuration_must_still_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tools = Mock(CONTAINERS={"core": ("gateway",)}, APP={"core": "gateway"})
+            release = web.WebRelease(Path(directory), TARGET, tools)
+            release.compose_hashes = Mock(return_value={"core": "expected"})
+            release.op.dc.return_value = "gateway"
+            labels = {"com.docker.compose.config-hash": "expected"}
+            tools.inspect.return_value = {
+                "Config": {"Labels": labels}, "Id": "gateway", "Image": "current",
+                "State": {"Running": True, "Health": {"Status": "healthy"}, "StartedAt": "start"},
+            }
+            for settings in ({}, {"LAIAI_MIGRATION_MODE": "auto"}):
+                tools.environment.return_value = settings
+                with self.assertRaisesRegex(RuntimeError, "migration mode drift"):
+                    release.stack()
+            tools.environment.return_value = {"LAIAI_MIGRATION_MODE": "verify"}
+            labels["com.docker.compose.config-hash"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "configuration drift"):
+                release.stack()
+            tools.app_ready.assert_not_called()
+
     def test_assets_are_immutable_and_both_generations_survive_recovery(self):
         old = {"a.js": "old", "common.css": "same"}
         combined = {**old, "b.js": "new"}

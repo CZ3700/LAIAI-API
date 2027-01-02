@@ -107,7 +107,10 @@ class WebRelease:
         require(self.revision() == self.target, "fast-forward failed")
 
     def compose_hashes(self):
-        return dict(row.split() for row in self.op.dc("config", "--hash=*").splitlines())
+        # Match rollout_0029.start_apps. Only the read-only Compose config
+        # command needs the override. Never reconfigure the running roles.
+        output = self.op.dc("config", "--hash=*", env={"LAIAI_MIGRATION_MODE": "verify"})
+        return dict(row.split() for row in output.splitlines())
 
     def env_digest(self):
         return hashlib.sha256(self.op.env.read_bytes()).hexdigest()
@@ -125,11 +128,13 @@ class WebRelease:
             for name in names:
                 item = r.inspect(name)
                 require(item["Config"]["Labels"]["com.docker.compose.config-hash"] == hashes[service],
-                        "service configuration drift")
+                        f"{service} configuration drift")
                 require(item["State"]["Running"] and item["State"]["Health"]["Status"] == "healthy",
                         "unhealthy dependency")
                 ids[name] = item["Id"] + ":" + item["State"]["StartedAt"]
                 if service in r.APP:
+                    require(r.environment(item).get("LAIAI_MIGRATION_MODE") == "verify",
+                            f"{service} migration mode drift")
                     require(apps.setdefault(service, item["Image"]) == item["Image"], "mixed replicas")
         r.app_ready(apps)
         return {"instances": ids, "config": hashes, "env": self.env_digest()}
